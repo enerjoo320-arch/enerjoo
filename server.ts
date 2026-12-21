@@ -2085,10 +2085,32 @@ ${urls.join("\n")}
       userDocFields?.rejected?.stringValue === "true" ||
       userDocFields?.rejected?.integerValue === "1";
 
-    const isExcludedAdmin = SERVER_EXCLUDED_ADMIN_EMAILS.includes(docEmail);
+    const splitEnvCsv = (val: string | undefined, lower: boolean): string[] =>
+      val ? val.split(",").map(v => (lower ? v.trim().toLowerCase() : v.trim())).filter(Boolean) : [];
+    const allAdminEmails = Array.from(
+      new Set([
+        ...SERVER_ADMIN_EMAILS.map(e => e.toLowerCase().trim()),
+        ...splitEnvCsv(process.env.PRODUCT_ADMIN_EMAILS, true),
+        ...splitEnvCsv(process.env.ADMIN_EMAILS, true)
+      ])
+    );
+    const allAdminUids = Array.from(
+      new Set([
+        ...splitEnvCsv(process.env.PRODUCT_ADMIN_UIDS, false),
+        ...splitEnvCsv(process.env.ADMIN_UIDS, false)
+      ])
+    );
+    const emailVerified = Boolean(payload.email_verified);
+    const isExcludedAdmin = SERVER_EXCLUDED_ADMIN_EMAILS.includes(docEmail) || (Boolean(tokenEmail) && SERVER_EXCLUDED_ADMIN_EMAILS.includes(tokenEmail));
+    const isAdminByUid = !isExcludedAdmin && allAdminUids.includes(uid);
+    const isAdminByClaim = !isExcludedAdmin && (payload.admin === true || payload.role === "admin");
+    const isAdminByEmail =
+      !isExcludedAdmin &&
+      (SERVER_ADMIN_EMAILS.includes(docEmail) ||
+        (emailVerified && Boolean(tokenEmail) && allAdminEmails.includes(tokenEmail)));
     const isAdmin =
       !isExcludedAdmin &&
-      (SERVER_ADMIN_EMAILS.includes(docEmail) || docType === "admin");
+      (isAdminByUid || isAdminByClaim || isAdminByEmail || docType === "admin");
 
     if (isAdmin) {
       return {
@@ -2577,6 +2599,7 @@ ${urls.join("\n")}
         });
       }
 
+      const targetProductId = String(existing.product_id || productId).trim();
       const safeBody = numericValidation.normalizedPayload;
 
       // Never allow a supplier or absent payload field to alter existing product ownership
@@ -2594,16 +2617,21 @@ ${urls.join("\n")}
               safeBody.supplierId ||
               safeBody.supplier ||
               extractProductSupplierOwnerId(existing) ||
-              authCheck.uid ||
               ""
             ).trim();
 
       if (authoritativeOwnerUid) {
         safeBody.owner_uid = authoritativeOwnerUid;
       }
-      safeBody.supplier_id = authoritativeSupplierId;
-      safeBody.supplierId = authoritativeSupplierId;
-      safeBody.supplier = authoritativeSupplierId;
+      if (authoritativeSupplierId) {
+        safeBody.supplier_id = authoritativeSupplierId;
+        safeBody.supplierId = authoritativeSupplierId;
+        safeBody.supplier = authoritativeSupplierId;
+      } else {
+        delete safeBody.supplier_id;
+        delete safeBody.supplierId;
+        delete safeBody.supplier;
+      }
       if (Array.isArray(safeBody.suppliers) && authCheck.role === "supplier") {
         safeBody.suppliers = safeBody.suppliers.map((s: any) => ({
           ...s,
@@ -2613,6 +2641,7 @@ ${urls.join("\n")}
 
       const workerUpdatePayload = {
         ...safeBody,
+        product_id: targetProductId,
         specs: typeof safeBody.specs === "object" && safeBody.specs !== null
           ? JSON.stringify(safeBody.specs)
           : safeBody.specs,
@@ -2624,7 +2653,7 @@ ${urls.join("\n")}
       // Strictly forward to Cloudflare Worker and require confirmed D1 persistence before returning 200
       let cfRes: Response;
       try {
-        cfRes = await fetch(`${CF_WORKER_API}/products/${encodeURIComponent(productId)}`, {
+        cfRes = await fetch(`${CF_WORKER_API}/products/${encodeURIComponent(targetProductId)}`, {
           method: req.method === "PATCH" ? "PATCH" : "PUT",
           headers: {
             "Content-Type": "application/json",
@@ -2692,9 +2721,14 @@ ${urls.join("\n")}
         });
       }
 
-      const confirmedOwnerUid = cfJson?.owner_uid || existingOwnerUid || authoritativeOwnerUid || undefined;
-      const confirmedSupplier = cfJson?.supplier || cfJson?.supplier_id || authoritativeSupplierId;
+      const workerUpdatedRow = cfJson?.product && typeof cfJson.product === "object" ? cfJson.product : null;
+      const confirmedOwnerUid = workerUpdatedRow?.owner_uid || cfJson?.owner_uid || existingOwnerUid || authoritativeOwnerUid || undefined;
+      const confirmedSupplier = workerUpdatedRow?.supplier || cfJson?.supplier || cfJson?.supplier_id || authoritativeSupplierId || undefined;
 
+      if (deletedProductIds.has(targetProductId)) {
+        deletedProductIds.delete(targetProductId);
+        await saveDeletedProducts();
+      }
       if (deletedProductIds.has(productId)) {
         deletedProductIds.delete(productId);
         await saveDeletedProducts();
@@ -2702,38 +2736,44 @@ ${urls.join("\n")}
 
       const mergedPayload = {
         ...existing,
+        ...(workerUpdatedRow || {}),
         ...safeBody,
-        product_id: productId,
-        id: existing.id || productId,
-        owner_uid: confirmedOwnerUid,
-        supplier_id: confirmedSupplier,
-        supplierId: confirmedOwnerUid || confirmedSupplier,
-        supplier: confirmedSupplier,
+        product_id: targetProductId,
+        id: existing.id || workerUpdatedRow?.id || targetProductId,
+        ...(confirmedOwnerUid ? { owner_uid: confirmedOwnerUid } : {}),
+        ...(confirmedSupplier
+          ? {
+              supplier_id: confirmedSupplier,
+              supplierId: confirmedOwnerUid || confirmedSupplier,
+              supplier: confirmedSupplier
+            }
+          : {}),
         specs: {
           ...(existing.specs || {}),
           ...(safeBody.specs || {})
         },
-        updated_at: new Date().toISOString()
+        updated_at: workerUpdatedRow?.updated_at || new Date().toISOString()
       };
 
       const normalized = normalizeProductRecord(mergedPayload);
 
       // Update local caches ONLY after D1 confirms durable update
-      const existingIdx = activeCatalogProducts.findIndex(p => String(p.product_id) === productId || String(p.id) === productId);
+      const existingIdx = activeCatalogProducts.findIndex(p => String(p.product_id) === targetProductId || String(p.id) === targetProductId);
       if (existingIdx >= 0) {
         activeCatalogProducts[existingIdx] = normalized;
       } else {
         activeCatalogProducts.push(normalized);
       }
 
-      editedProductsMap.set(productId, normalized);
+      editedProductsMap.set(targetProductId, normalized);
       await saveEditedProducts();
-      liveD1ProductsCache.set(productId, { ...normalized, _fromD1: true });
+      liveD1ProductsCache.set(targetProductId, { ...normalized, _fromD1: true });
 
       res.json({
         success: true,
         ok: true,
         persisted_to_d1: true,
+        product_id: targetProductId,
         owner_uid: confirmedOwnerUid,
         supplier_id: confirmedSupplier,
         product: normalized
@@ -2763,8 +2803,9 @@ ${urls.join("\n")}
     }
 
     try {
+      let cfRes: Response;
       try {
-        await fetch(`${CF_WORKER_API}/products`, {
+        cfRes = await fetch(`${CF_WORKER_API}/products`, {
           method: "DELETE",
           headers: {
             "Authorization": authHeader!,
@@ -2772,8 +2813,52 @@ ${urls.join("\n")}
           },
           signal: AbortSignal.timeout(10000)
         });
-      } catch (cfErr) {
-        console.warn("Could not push bulk delete to Cloudflare Worker:", cfErr);
+      } catch (cfErr: any) {
+        const isTimeout = cfErr?.name === "TimeoutError" || cfErr?.name === "AbortError";
+        return res.status(isTimeout ? 504 : 502).json({
+          ok: false,
+          success: false,
+          persisted_to_d1: false,
+          error: {
+            code: isTimeout ? "WORKER_TIMEOUT" : "WORKER_UNREACHABLE",
+            message: isTimeout
+              ? "انتهت مهلة الاتصال بقاعدة البيانات (Cloudflare D1). لم يتم حذف أي منتج."
+              : "تعذر الاتصال بخادم قاعدة البيانات (Cloudflare D1). لم يتم حذف أي منتج."
+          }
+        });
+      }
+
+      if (!cfRes.ok) {
+        const rawErrText = await cfRes.text().catch(() => "");
+        let errJson: any = null;
+        try {
+          errJson = rawErrText ? JSON.parse(rawErrText) : null;
+        } catch {
+          errJson = null;
+        }
+        return res.status(cfRes.status >= 500 ? 502 : cfRes.status).json(
+          errJson && typeof errJson === "object"
+            ? { ...errJson, ok: false, success: false, persisted_to_d1: false }
+            : {
+                ok: false,
+                success: false,
+                persisted_to_d1: false,
+                error: {
+                  code: "D1_DELETE_FAILED",
+                  message: `فشل حذف المنتجات من قاعدة البيانات (HTTP ${cfRes.status}).`
+                }
+              }
+        );
+      }
+
+      const cfJson: any = await cfRes.json().catch(() => null);
+      if (cfJson && (cfJson.ok === false || cfJson.success === false)) {
+        return res.status(502).json({
+          ...cfJson,
+          ok: false,
+          success: false,
+          persisted_to_d1: false
+        });
       }
 
       loadDeletedProducts();
@@ -2797,11 +2882,12 @@ ${urls.join("\n")}
       res.json({
         success: true,
         ok: true,
+        persisted_to_d1: true,
         message: "تم حذف جميع المنتجات بنجاح (DELETE FROM products;)",
         deleted_count: deletedProductIds.size
       });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: "Failed to purge products" });
+      res.status(500).json({ success: false, ok: false, persisted_to_d1: false, error: "Failed to purge products" });
     }
   });
 
@@ -2852,9 +2938,12 @@ ${urls.join("\n")}
         }
       }
 
-      // Forward to Cloudflare Worker with Authorization Bearer header
+      const targetProductId = String(existing.product_id || pId).trim();
+
+      // Strictly forward DELETE to Cloudflare Worker and confirm D1 deletion before mutating local state
+      let cfRes: Response;
       try {
-        await fetch(`${CF_WORKER_API}/products/${encodeURIComponent(pId)}`, {
+        cfRes = await fetch(`${CF_WORKER_API}/products/${encodeURIComponent(targetProductId)}`, {
           method: "DELETE",
           headers: {
             "Authorization": authHeader!,
@@ -2862,29 +2951,94 @@ ${urls.join("\n")}
           },
           signal: AbortSignal.timeout(10000)
         });
-      } catch {
-        // Continue with local deletion
+      } catch (cfErr: any) {
+        const isTimeout = cfErr?.name === "TimeoutError" || cfErr?.name === "AbortError";
+        console.error(`Failed to reach Cloudflare Worker on DELETE /api/products/${targetProductId}:`, cfErr);
+        return res.status(isTimeout ? 504 : 502).json({
+          ok: false,
+          success: false,
+          persisted_to_d1: false,
+          error: {
+            code: isTimeout ? "WORKER_TIMEOUT" : "WORKER_UNREACHABLE",
+            message: isTimeout
+              ? "انتهت مهلة الاتصال بقاعدة البيانات (Cloudflare D1). لم يتم حذف المنتج."
+              : "تعذر الاتصال بخادم قاعدة البيانات (Cloudflare D1). لم يتم حذف المنتج."
+          },
+          message: isTimeout
+            ? "انتهت مهلة الاتصال بقاعدة البيانات (Cloudflare D1). لم يتم حذف المنتج."
+            : "تعذر الاتصال بخادم قاعدة البيانات (Cloudflare D1). لم يتم حذف المنتج."
+        });
       }
 
-      deletedProductIds.add(pId);
+      if (!cfRes.ok) {
+        const rawErrText = await cfRes.text().catch(() => "");
+        let errJson: any = null;
+        try {
+          errJson = rawErrText ? JSON.parse(rawErrText) : null;
+        } catch {
+          errJson = null;
+        }
+        const statusToReturn = cfRes.status >= 500 ? 502 : cfRes.status;
+        return res.status(statusToReturn).json(
+          errJson && typeof errJson === "object"
+            ? { ...errJson, ok: false, success: false, persisted_to_d1: false }
+            : {
+                ok: false,
+                success: false,
+                persisted_to_d1: false,
+                error: {
+                  code: "D1_DELETE_FAILED",
+                  message: `فشل حذف المنتج من قاعدة البيانات (HTTP ${cfRes.status}). لم يتم إجراء أي حذف محلي.`
+                },
+                message: `فشل حذف المنتج من قاعدة البيانات (HTTP ${cfRes.status}). لم يتم إجراء أي حذف محلي.`
+              }
+        );
+      }
+
+      const cfJson: any = await cfRes.json().catch(() => null);
+      if (cfJson && (cfJson.ok === false || cfJson.success === false)) {
+        return res.status(502).json({
+          ...cfJson,
+          ok: false,
+          success: false,
+          persisted_to_d1: false,
+          error: cfJson.error || {
+            code: "D1_DELETE_REJECTED",
+            message: "لم تؤكد قاعدة البيانات حذف المنتج."
+          }
+        });
+      }
+
+      deletedProductIds.add(targetProductId);
       await saveDeletedProducts();
 
-      if (editedProductsMap.has(pId)) {
+      if (editedProductsMap.has(targetProductId) || editedProductsMap.has(pId)) {
+        editedProductsMap.delete(targetProductId);
         editedProductsMap.delete(pId);
         await saveEditedProducts();
       }
 
       // Purge from live D1 cache immediately
+      liveD1ProductsCache.delete(targetProductId);
       liveD1ProductsCache.delete(pId);
 
-      const idx = activeCatalogProducts.findIndex(p => String(p.product_id) === pId || String(p.id) === pId);
+      const idx = activeCatalogProducts.findIndex(
+        p => String(p.product_id) === targetProductId || String(p.id) === targetProductId || String(p.id) === pId
+      );
       if (idx >= 0) {
         activeCatalogProducts.splice(idx, 1);
       }
 
-      res.json({ success: true, ok: true, product_id: pId });
+      res.json({
+        success: true,
+        ok: true,
+        deleted: true,
+        persisted_to_d1: true,
+        product_id: targetProductId,
+        references: cfJson?.references
+      });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: "Failed to delete product" });
+      res.status(500).json({ success: false, ok: false, persisted_to_d1: false, error: "Failed to delete product" });
     }
   });
 

@@ -1552,8 +1552,23 @@ export const verifyCurrentSupplierApprovalStatus = async (): Promise<{
 
   const uid = currentUser.uid;
   const authEmail = String(currentUser.email || '').toLowerCase().trim();
-  const snap = await getDoc(doc(db, USERS_COLLECTION, uid));
-  const data = snap.exists() ? snap.data() : {};
+  const isAuthAdminEmail =
+    Boolean(authEmail) &&
+    !SERVICE_EXCLUDED_ADMIN_EMAILS.includes(authEmail) &&
+    SERVICE_ADMIN_EMAILS.includes(authEmail);
+
+  let data: Record<string, any> = {};
+  try {
+    const snap = await getDoc(doc(db, USERS_COLLECTION, uid));
+    data = snap.exists() ? snap.data() : {};
+  } catch (fsErr) {
+    // Allowlisted admin accounts still proceed to the backend, where RS256 token verification is strictly enforced.
+    if (isAuthAdminEmail) {
+      return { uid, role: 'admin' };
+    }
+    throw fsErr;
+  }
+
   const docEmail = String(data?.email || authEmail).toLowerCase().trim();
   const isExcludedAdmin = SERVICE_EXCLUDED_ADMIN_EMAILS.includes(docEmail);
   const isAdmin =
@@ -1730,8 +1745,16 @@ export const updateProduct = async (productId: string | number, data: Partial<Pr
   payload.updated_at = new Date().toISOString();
 
   let confirmedOwnerUid = authInfo.role === 'supplier' ? authInfo.uid : sanitizedData.owner_uid;
+  let updatedFromServer: Partial<Product> | null = null;
   try {
-    const putRes = await requestProductsApi<{ success?: boolean; ok?: boolean; error?: string; owner_uid?: string }>(
+    const putRes = await requestProductsApi<{
+      success?: boolean;
+      ok?: boolean;
+      error?: string;
+      owner_uid?: string;
+      product_id?: string;
+      product?: Record<string, any> | null;
+    }>(
       `/products/${encodeURIComponent(pId)}`,
       {
         method: 'PUT',
@@ -1739,13 +1762,17 @@ export const updateProduct = async (productId: string | number, data: Partial<Pr
       }
     );
     if (putRes?.owner_uid) confirmedOwnerUid = putRes.owner_uid;
+    if (putRes?.product && typeof putRes.product === 'object') {
+      updatedFromServer = mapD1ProductToProduct(putRes.product);
+    }
   } catch (putErr: any) {
-    // Only fallback to POST /products if PUT returned 404 specifically because a baseline product row is not yet in D1
+    // Only fallback to POST /products if PUT returned 404 specifically because an unseeded baseline catalog item is not yet in D1
     const isRouteMissing =
       putErr?.code === 'NOT_FOUND' ||
       putErr?.code === 'PRODUCT_NOT_FOUND' ||
       String(putErr?.detail || '').includes('المسار غير موجود');
-    if (putErr?.status === 404 && !isRouteMissing && authInfo.role === 'admin') {
+    const isBaselineCatalogItem = productsData.some(p => String(p.id) === pId);
+    if (putErr?.status === 404 && !isRouteMissing && authInfo.role === 'admin' && isBaselineCatalogItem) {
       const postRes = await requestProductsApi<{ success?: boolean; ok?: boolean; owner_uid?: string }>(`/products`, {
         method: 'POST',
         body: JSON.stringify(payload)
@@ -1759,6 +1786,7 @@ export const updateProduct = async (productId: string | number, data: Partial<Pr
   // Persist locally and notify listeners ONLY after backend API confirms success
   unmarkProductAsDeleted(pId);
   saveEditedProduct(pId, {
+    ...(updatedFromServer || {}),
     ...sanitizedData,
     product_id: pId,
     ...(confirmedOwnerUid ? { owner_uid: confirmedOwnerUid } : {})

@@ -193,25 +193,31 @@ let jwksLastFetchedAt = 0;
  * and imports each key using WebCrypto (RSASSA-PKCS1-v1_5 / SHA-256).
  * Supports automatic key rotation when Google issues a new kid.
  */
-async function fetchAndCacheGoogleJwks(force = false): Promise<void> {
+async function fetchAndCacheGoogleJwks(force = false): Promise<boolean> {
   const nowMs = Date.now();
   // Throttle periodic refreshes to at most once per 60 seconds.
   // When force=true (unknown kid during rotation), throttle to once per 5 seconds to prevent rate-limiting.
   if (!force && nowMs - jwksLastFetchedAt < 60000 && googleJwksCache.size > 0) {
-    return;
+    return true;
   }
   if (force && nowMs - jwksLastFetchedAt < 5000 && googleJwksCache.size > 0) {
-    return;
+    return true;
   }
 
   const jwksUrl = 'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
-  const res = await fetch(jwksUrl, {
-    headers: { 'Accept': 'application/json' },
-  });
+  let res: Response;
+  try {
+    res = await fetch(jwksUrl, {
+      headers: { 'Accept': 'application/json' },
+    });
+  } catch (netErr) {
+    console.warn('[Firebase JWKS] Network error fetching Google public keys:', netErr);
+    return false;
+  }
 
   if (!res.ok) {
     console.warn(`[Firebase JWKS] Failed to fetch Google public keys: status ${res.status}`);
-    return;
+    return false;
   }
 
   // Parse max-age from Cache-Control header, default to 6 hours
@@ -220,8 +226,15 @@ async function fetchAndCacheGoogleJwks(force = false): Promise<void> {
   const maxAgeSec = match ? parseInt(match[1], 10) : 21600;
   const expiresAt = nowMs + maxAgeSec * 1000;
 
-  const data: any = await res.json();
+  let data: any;
+  try {
+    data = await res.json();
+  } catch (parseErr) {
+    console.warn('[Firebase JWKS] Invalid JSON from Google public keys endpoint:', parseErr);
+    return false;
+  }
   if (data && Array.isArray(data.keys)) {
+    let imported = 0;
     for (const key of data.keys) {
       if (key.kid && key.kty === 'RSA') {
         try {
@@ -233,13 +246,18 @@ async function fetchAndCacheGoogleJwks(force = false): Promise<void> {
             ['verify']
           );
           googleJwksCache.set(key.kid, { cryptoKey, expiresAt });
+          imported++;
         } catch (importErr) {
           console.warn(`[Firebase JWKS] Failed to import key kid=${key.kid}:`, importErr);
         }
       }
     }
-    jwksLastFetchedAt = nowMs;
+    if (imported > 0) {
+      jwksLastFetchedAt = nowMs;
+      return true;
+    }
   }
+  return false;
 }
 
 export interface VerifiedFirebaseToken {
@@ -366,8 +384,16 @@ export async function verifyFirebaseIdToken(
   let cachedKey = googleJwksCache.get(kid);
 
   if (!cachedKey || cachedKey.expiresAt < Date.now()) {
-    await fetchAndCacheGoogleJwks(true);
+    const fetchOk = await fetchAndCacheGoogleJwks(true);
     cachedKey = googleJwksCache.get(kid);
+    if (!cachedKey && !fetchOk) {
+      return {
+        valid: false,
+        status: 503,
+        code: 'AUTH_KEYS_UNAVAILABLE',
+        message: 'تعذر الوصول إلى مفاتيح التحقق من الهوية حالياً. يرجى إعادة المحاولة.',
+      };
+    }
   }
 
   if (!cachedKey) {
@@ -764,22 +790,28 @@ export async function authenticateUser(request: Request, env: Env): Promise<Auth
   //    - PRODUCT_ADMIN_EMAILS: STRICTLY requires cryptographically verified email (emailVerified === true)
   //    - PRODUCT_ADMIN_UIDS: Matches verified token subject (uid) from server configuration only
   // b) Or cryptographically verified Firebase Custom Claims (claims.admin === true or claims.role === 'admin')
-  const dynamicAdminEmails = env.PRODUCT_ADMIN_EMAILS
-    ? env.PRODUCT_ADMIN_EMAILS.split(',').map(e => e.trim().toLowerCase())
-    : [];
-  const dynamicAdminUids = env.PRODUCT_ADMIN_UIDS
-    ? env.PRODUCT_ADMIN_UIDS.split(',').map(u => u.trim())
-    : [];
-
-  const allAdminEmails = [...PRODUCT_ADMIN_EMAILS, ...dynamicAdminEmails];
-  const allAdminUids = [...PRODUCT_ADMIN_UIDS, ...dynamicAdminUids];
+  const allAdminEmails = Array.from(
+    new Set([
+      ...PRODUCT_ADMIN_EMAILS.map(e => e.trim().toLowerCase()).filter(Boolean),
+      ...parseAllowlistCsv(env.PRODUCT_ADMIN_EMAILS, true),
+      ...parseAllowlistCsv(env.ADMIN_EMAILS, true),
+    ])
+  );
+  const allAdminUids = Array.from(
+    new Set([
+      ...PRODUCT_ADMIN_UIDS.map(u => u.trim()).filter(Boolean),
+      ...parseAllowlistCsv(env.PRODUCT_ADMIN_UIDS, false),
+      ...parseAllowlistCsv(env.ADMIN_UIDS, false),
+    ])
+  );
 
   const isExcluded = EXCLUDED_ADMIN_EMAILS.includes(email);
   const isAdminByClaim = !isExcluded && (claims.admin === true || claims.role === 'admin');
   // Admin by trusted server-side UID list (token sub only, never from request body)
   const isAdminByUid = !isExcluded && allAdminUids.length > 0 && allAdminUids.includes(uid);
   // Admin by trusted email list (requires emailVerified === true from cryptographic JWT)
-  const isAdminByEmail = !isExcluded && Boolean(emailVerified) && allAdminEmails.includes(email);
+  const isEmailInAllowlist = !isExcluded && Boolean(email) && allAdminEmails.includes(email);
+  const isAdminByEmail = isEmailInAllowlist && Boolean(emailVerified);
   const isAdmin = isAdminByClaim || isAdminByUid || isAdminByEmail;
 
   if (isAdmin) {
@@ -797,6 +829,15 @@ export async function authenticateUser(request: Request, env: Env): Promise<Auth
         rawToken,
         claims,
       },
+    };
+  }
+
+  if (isEmailInAllowlist && !emailVerified) {
+    return {
+      allowed: false,
+      status: 403,
+      code: 'ADMIN_EMAIL_NOT_VERIFIED',
+      message: 'يتطلب تنفيذ عمليات المسؤول توثيق البريد الإلكتروني لحساب الإدارة أولاً.',
     };
   }
 
@@ -2372,12 +2413,20 @@ async function handleProducts(request: Request, env: Env, path: string, method: 
 
     if (!productId) return errorJson('Product ID required in path', 400, request);
 
-    const existing: any = await env.DB.prepare(
-      'SELECT * FROM products WHERE product_id = ? OR id = ?'
-    )
-      .bind(productId, productId)
+    let existing: any = await env.DB.prepare('SELECT * FROM products WHERE product_id = ?')
+      .bind(productId)
       .first();
+    if (!existing) {
+      existing = await env.DB.prepare('SELECT * FROM products WHERE id = ?')
+        .bind(productId)
+        .first();
+    }
     if (!existing) return errorJson(`Product not found: ${productId}`, 404, request);
+
+    const targetProductId = existing.product_id ? String(existing.product_id).trim() : '';
+    if (!targetProductId) {
+      return errorJson(`Product canonical product_id missing for: ${productId}`, 409, request);
+    }
 
     // Strict Supplier Ownership Enforcement: Suppliers can ONLY edit products belonging to their own owner_uid
     if (authCheck.role === 'supplier') {
@@ -2426,36 +2475,57 @@ async function handleProducts(request: Request, env: Env, path: string, method: 
 
     const body = numericValidation.normalizedPayload;
 
-    const brand = body.brand || null;
-    const model = body.model || body.name || null;
-    const productCategory = body.product_category || body.category || null;
-    const productType = body.product_type || body.type || null;
-    const technology = body.technology || null;
+    const toNonEmptyStringOrNull = (val: unknown): string | null => {
+      if (val === undefined || val === null) return null;
+      const str = String(val).trim();
+      return str.length > 0 ? str : null;
+    };
+
+    const brand = toNonEmptyStringOrNull(body.brand);
+    const model = toNonEmptyStringOrNull(body.model ?? body.name);
+    const productCategory = toNonEmptyStringOrNull(body.product_category ?? body.category);
+    const productType = toNonEmptyStringOrNull(body.product_type ?? body.type);
+    const technology = toNonEmptyStringOrNull(body.technology);
     const powerW = body.power_w !== undefined ? body.power_w : (body.power !== undefined ? body.power : null);
     const ratedPowerKw = body.rated_power_kw !== undefined ? body.rated_power_kw : null;
     const priceEgp = body.price_egp !== undefined ? body.price_egp : (body.price !== undefined ? body.price : null);
     const efficiencyPercent = body.efficiency_percent !== undefined ? body.efficiency_percent : (body.efficiency !== undefined ? body.efficiency : null);
     const warrantyYears = body.warranty_years !== undefined ? body.warranty_years : (body.warranty !== undefined ? body.warranty : null);
-    const dimensionsMm = body.dimensions_mm || null;
+    const dimensionsMm = toNonEmptyStringOrNull(body.dimensions_mm);
     const weightKg = body.weight_kg !== undefined ? body.weight_kg : (body.weight !== undefined ? body.weight : null);
-    const notes = body.notes || body.description || null;
-    const imageUrl = body.image_url || body.image || null;
-    const availability = body.availability || (body.status === 'out_of_stock' ? 'Out of Stock' : body.status === 'limited' ? 'Limited' : 'Available');
+    const notes = toNonEmptyStringOrNull(body.notes ?? body.description);
+    const imageUrl = toNonEmptyStringOrNull(body.image_url ?? body.image);
+
+    // Preserve existing availability when neither availability nor status is sent (prevents silent overwrite on partial edits)
+    let availability: string | null = null;
+    const explicitAvailability = toNonEmptyStringOrNull(body.availability);
+    const explicitStatus = toNonEmptyStringOrNull(body.status)?.toLowerCase();
+    if (explicitAvailability) {
+      availability = explicitAvailability;
+    } else if (explicitStatus === 'out_of_stock') {
+      availability = 'Out of Stock';
+    } else if (explicitStatus === 'limited') {
+      availability = 'Limited';
+    } else if (explicitStatus === 'available') {
+      availability = 'Available';
+    }
+
     const vmpV = body.vmp_v !== undefined ? body.vmp_v : null;
     const impA = body.imp_a !== undefined ? body.imp_a : null;
     const vocV = body.voc_v !== undefined ? body.voc_v : null;
     const iscA = body.isc_a !== undefined ? body.isc_a : null;
-    const acVoltageV = body.ac_voltage_v || null;
+    const acVoltageV = toNonEmptyStringOrNull(body.ac_voltage_v);
     const nominalVoltageV = body.nominal_voltage_v !== undefined ? body.nominal_voltage_v : null;
     const batteryVoltageV = body.battery_voltage_v !== undefined ? body.battery_voltage_v : null;
     const capacityAh = body.capacity_ah !== undefined ? body.capacity_ah : null;
     const maxPvVoc = body.max_pv_open_circuit_voltage_v !== undefined ? body.max_pv_open_circuit_voltage_v : null;
-    
-    // Suppliers CANNOT transfer product ownership to anyone else
+    const pvMpptRangeV = toNonEmptyStringOrNull(body.pv_mppt_voltage_range_v);
+
+    // Suppliers CANNOT transfer product ownership to anyone else; Admin preserves existing supplier if omitted
     const supplier =
       authCheck.role === 'supplier'
         ? authCheck.uid
-        : body.supplier || body.supplier_id || existing.supplier || null;
+        : toNonEmptyStringOrNull(body.supplier ?? body.supplier_id) ?? null;
 
     await env.DB.prepare(
       `UPDATE products SET 
@@ -2483,9 +2553,10 @@ async function handleProducts(request: Request, env: Env, path: string, method: 
         battery_voltage_v = COALESCE(?, battery_voltage_v),
         capacity_ah = COALESCE(?, capacity_ah),
         max_pv_open_circuit_voltage_v = COALESCE(?, max_pv_open_circuit_voltage_v),
+        pv_mppt_voltage_range_v = COALESCE(?, pv_mppt_voltage_range_v),
         supplier = COALESCE(?, supplier),
         updated_at = datetime('now')
-      WHERE product_id = ? OR id = ?`
+      WHERE product_id = ?`
     )
       .bind(
         brand,
@@ -2512,20 +2583,25 @@ async function handleProducts(request: Request, env: Env, path: string, method: 
         batteryVoltageV,
         capacityAh,
         maxPvVoc,
+        pvMpptRangeV,
         supplier,
-        productId,
-        productId
+        targetProductId
       )
       .run();
 
-    const authoritativeSupplier = supplier || existing.supplier || null;
+    const updatedRow: any = await env.DB.prepare('SELECT * FROM products WHERE product_id = ?')
+      .bind(targetProductId)
+      .first();
+
+    const authoritativeSupplier = updatedRow?.supplier ?? supplier ?? existing.supplier ?? null;
     return successJson(
       {
         message: 'Product updated successfully',
-        product_id: existing.product_id || productId,
-        owner_uid: existing.owner_uid || null,
+        product_id: targetProductId,
+        owner_uid: updatedRow?.owner_uid || existing.owner_uid || null,
         supplier: authoritativeSupplier,
         supplier_id: authoritativeSupplier,
+        product: updatedRow || null,
       },
       200,
       request
@@ -2560,12 +2636,20 @@ async function handleProducts(request: Request, env: Env, path: string, method: 
       }
     }
 
-    const existing: any = await env.DB.prepare(
-      'SELECT * FROM products WHERE product_id = ? OR id = ?'
-    )
-      .bind(productId, productId)
+    let existing: any = await env.DB.prepare('SELECT * FROM products WHERE product_id = ?')
+      .bind(productId)
       .first();
+    if (!existing) {
+      existing = await env.DB.prepare('SELECT * FROM products WHERE id = ?')
+        .bind(productId)
+        .first();
+    }
     if (!existing) return errorJson(`Product not found: ${productId}`, 404, request);
+
+    const targetProductId = existing.product_id ? String(existing.product_id).trim() : '';
+    if (!targetProductId) {
+      return errorJson(`Product canonical product_id missing for: ${productId}`, 409, request);
+    }
 
     // Strict Supplier Ownership Enforcement
     if (authCheck.role === 'supplier') {
@@ -2586,8 +2670,73 @@ async function handleProducts(request: Request, env: Env, path: string, method: 
       }
     }
 
-    await env.DB.prepare('DELETE FROM products WHERE product_id = ? OR id = ?').bind(productId, productId).run();
-    return successJson({ message: 'Product deleted successfully', product_id: productId }, 200, request);
+    // Inspect related records (reviews & quotation items) safely before deleting
+    let reviewRefs = 0;
+    let quotationItemRefs = 0;
+    try {
+      const rCount: any = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM product_reviews WHERE product_id = ?')
+        .bind(targetProductId)
+        .first();
+      reviewRefs = Number(rCount?.cnt ?? 0);
+    } catch {
+      // Table may not exist in older schemas
+    }
+    try {
+      const qCount: any = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM quotation_items WHERE product_id = ?')
+        .bind(targetProductId)
+        .first();
+      quotationItemRefs = Number(qCount?.cnt ?? 0);
+    } catch {
+      // Table may not exist in older schemas
+    }
+
+    let deleteRes: any;
+    try {
+      deleteRes = await env.DB.prepare('DELETE FROM products WHERE product_id = ?')
+        .bind(targetProductId)
+        .run();
+    } catch (delErr: any) {
+      const errMsg = String(delErr?.message || delErr);
+      if (/foreign key/i.test(errMsg)) {
+        return json(
+          {
+            ok: false,
+            success: false,
+            error: {
+              code: 'PRODUCT_HAS_REFERENCES',
+              message: 'تعذر حذف المنتج لأنه مرتبط بعروض أسعار أو تقييمات قائمة.',
+            },
+            references: {
+              product_reviews: reviewRefs,
+              quotation_items: quotationItemRefs,
+            },
+          },
+          409,
+          request
+        );
+      }
+      return errorJson(`Failed to delete product: ${errMsg}`, 500, request);
+    }
+
+    const changes = Number(deleteRes?.meta?.changes ?? 1);
+    if (changes === 0) {
+      return errorJson(`Product not found: ${targetProductId}`, 404, request);
+    }
+
+    return successJson(
+      {
+        message: 'Product deleted successfully',
+        deleted: true,
+        product_id: targetProductId,
+        deleted_count: changes,
+        references: {
+          product_reviews: reviewRefs,
+          quotation_items: quotationItemRefs,
+        },
+      },
+      200,
+      request
+    );
   }
 
   return errorJson(`Method ${method} not allowed for /products`, 405, request);

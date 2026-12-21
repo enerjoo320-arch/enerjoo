@@ -93,7 +93,7 @@ export const ProductDetail: React.FC<ProductDetailProps> = ({
     try {
       setIsDeleting(true);
       setDeleteError(null);
-      await onDelete(product.id);
+      await onDelete(product.product_id || product.id);
       setShowDeleteModal(false);
       onBack();
     } catch (err: any) {

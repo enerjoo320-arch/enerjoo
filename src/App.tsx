@@ -697,12 +697,12 @@ export default function App() {
               : 'You are not authorized to edit this product because it belongs to another supplier.'
           );
         }
-        const prodId = editingProduct.id.toString();
+        const prodId = getCanonicalProductId(editingProduct);
         const mergedProduct: Product = {
           ...editingProduct,
           ...productData,
-          id: editingProduct.id,
-          product_id: editingProduct.product_id || String(editingProduct.id),
+          id: editingProduct.product_id || editingProduct.id,
+          product_id: prodId,
           owner_uid: user.type === 'supplier' ? user.uid : (editingProduct.owner_uid || productData.owner_uid),
           supplierId: user.type === 'supplier' ? user.uid : (editingProduct.owner_uid || productData.supplierId || editingProduct.supplierId),
           specs: {
@@ -712,10 +712,10 @@ export default function App() {
         };
         // Wait for confirmed database update before updating UI state or navigating away
         await updateProduct(prodId, mergedProduct);
-        setProducts(prev => deduplicateProducts(prev.map(p => p.id.toString() === prodId ? mergedProduct : p)));
-        setCompareList(prev => deduplicateProducts(prev.map(p => p.id.toString() === prodId ? mergedProduct : p)));
-        setWishlist(prev => deduplicateProducts(prev.map(p => p.id.toString() === prodId ? mergedProduct : p)));
-        if (selectedProduct && selectedProduct.id.toString() === prodId) {
+        setProducts(prev => deduplicateProducts(prev.map(p => getCanonicalProductId(p) === prodId ? mergedProduct : p)));
+        setCompareList(prev => deduplicateProducts(prev.map(p => getCanonicalProductId(p) === prodId ? mergedProduct : p)));
+        setWishlist(prev => deduplicateProducts(prev.map(p => getCanonicalProductId(p) === prodId ? mergedProduct : p)));
+        if (selectedProduct && getCanonicalProductId(selectedProduct) === prodId) {
           setSelectedProduct(mergedProduct);
         }
         setEditingProduct(null);
@@ -781,16 +781,16 @@ export default function App() {
       return;
     }
 
-    const pId = productToDelete.id.toString();
+    const pId = getCanonicalProductId(productToDelete);
     try {
       setIsDeletingProduct(true);
       setDeleteError(null);
       // Wait for confirmed database deletion before removing from UI state
       await deleteProduct(pId);
-      setProducts(prev => prev.filter(p => p.id.toString() !== pId));
-      setCompareList(prev => prev.filter(p => p.id.toString() !== pId));
-      setWishlist(prev => prev.filter(p => p.id.toString() !== pId));
-      if (selectedProduct && selectedProduct.id.toString() === pId) {
+      setProducts(prev => prev.filter(p => getCanonicalProductId(p) !== pId));
+      setCompareList(prev => prev.filter(p => getCanonicalProductId(p) !== pId));
+      setWishlist(prev => prev.filter(p => getCanonicalProductId(p) !== pId));
+      if (selectedProduct && getCanonicalProductId(selectedProduct) === pId) {
         setSelectedProduct(null);
         navigateBack('home');
       }
@@ -848,11 +848,11 @@ export default function App() {
                       : 'Please sign in to your Enerjoo account first to delete this product.'
                   );
                 }
-                const pId = id.toString();
+                const pId = String(id).trim();
                 await deleteProduct(pId);
-                setProducts(prev => prev.filter(p => p.id.toString() !== pId));
-                setCompareList(prev => prev.filter(p => p.id.toString() !== pId));
-                setWishlist(prev => prev.filter(p => p.id.toString() !== pId));
+                setProducts(prev => prev.filter(p => getCanonicalProductId(p) !== pId));
+                setCompareList(prev => prev.filter(p => getCanonicalProductId(p) !== pId));
+                setWishlist(prev => prev.filter(p => getCanonicalProductId(p) !== pId));
                 setSelectedProduct(null);
                 navigateBack('home');
               }}
@@ -1236,11 +1236,11 @@ export default function App() {
             products={products} 
             suppliers={suppliers}
             onDelete={async (id) => {
-              const pId = id.toString();
+              const pId = String(id).trim();
               await deleteProduct(pId);
-              setProducts(prev => prev.filter(p => p.id.toString() !== pId));
-              setCompareList(prev => prev.filter(p => p.id.toString() !== pId));
-              setWishlist(prev => prev.filter(p => p.id.toString() !== pId));
+              setProducts(prev => prev.filter(p => getCanonicalProductId(p) !== pId));
+              setCompareList(prev => prev.filter(p => getCanonicalProductId(p) !== pId));
+              setWishlist(prev => prev.filter(p => getCanonicalProductId(p) !== pId));
             }}
             onEdit={(p) => { setEditingProduct(p); navigateToView('add'); }}
             adminSearch={adminSearch}

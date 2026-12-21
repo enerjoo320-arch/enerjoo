@@ -84,7 +84,7 @@ export const SupplierDashboard: React.FC<SupplierDashboardProps> = ({
     try {
       setIsDeleting(true);
       setDeleteError(null);
-      await onDelete(productToDelete.id);
+      await onDelete(productToDelete.product_id || productToDelete.id);
       setProductToDelete(null);
     } catch (err: any) {
       console.error('Failed to delete product:', err);
