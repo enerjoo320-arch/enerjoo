@@ -36,6 +36,7 @@ import {
   deduplicateProducts,
   getCanonicalProductId
 } from './services/firestoreService';
+import { isProductOwnedBySupplierUid, doesProductMatchSupplierFilter } from './utils/productOwnership';
 import { 
   getInitialExchangePrices, 
   getInitialExchangeRecords,
@@ -544,7 +545,7 @@ export default function App() {
 
     // Filter by supplier if requested
     if (supplierFilterId) {
-      items = items.filter(p => p.supplierId?.toString() === supplierFilterId.toString());
+      items = items.filter(p => doesProductMatchSupplierFilter(p, supplierFilterId));
     }
 
     // Filter by Category
@@ -651,14 +652,7 @@ export default function App() {
     if (!user || !product) return false;
     if (user.type === 'admin') return true;
     if (user.type !== 'supplier') return false;
-    const uid = String(user.uid || '').trim();
-    if (!uid) return false;
-    return (
-      String(product.supplierId || '').trim() === uid ||
-      String((product as any).supplier_id || '').trim() === uid ||
-      String((product as any).supplier || '').trim() === uid ||
-      Boolean(product.suppliers?.some(s => String(s?.id || '').trim() === uid))
-    );
+    return isProductOwnedBySupplierUid(product, user.uid);
   };
 
   const handleProductAction = async (productData: Omit<Product, 'id'>) => {
@@ -708,7 +702,9 @@ export default function App() {
           ...editingProduct,
           ...productData,
           id: editingProduct.id,
-          supplierId: user.type === 'supplier' ? user.uid : (productData.supplierId || editingProduct.supplierId),
+          product_id: editingProduct.product_id || String(editingProduct.id),
+          owner_uid: user.type === 'supplier' ? user.uid : (editingProduct.owner_uid || productData.owner_uid),
+          supplierId: user.type === 'supplier' ? user.uid : (editingProduct.owner_uid || productData.supplierId || editingProduct.supplierId),
           specs: {
             ...(editingProduct.specs || {}),
             ...(productData.specs || {})
@@ -728,7 +724,11 @@ export default function App() {
         const createdProduct: Product = {
           ...productData,
           id: newId,
-          supplierId: user.type === 'supplier' ? user.uid : productData.supplierId
+          product_id: newId,
+          owner_uid: user.type === 'supplier' ? user.uid : productData.owner_uid,
+          supplierId: user.type === 'supplier' ? user.uid : productData.supplierId,
+          supplier_id: user.type === 'supplier' ? user.uid : productData.supplier_id,
+          supplier: user.type === 'supplier' ? user.uid : productData.supplier
         } as Product;
         setProducts(prev => {
           const targetId = String(newId).trim();
@@ -1311,7 +1311,7 @@ export default function App() {
             setView={navigateToView}
             wishlistCount={wishlist.length}
             compareCount={compareList.length}
-            productsCount={user ? products.filter(p => p.supplierId === user.uid).length : 0}
+            productsCount={user ? products.filter(p => isProductOwnedBySupplierUid(p, user.uid)).length : 0}
           />
         );
       case 'calculator':

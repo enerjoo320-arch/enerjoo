@@ -6,6 +6,7 @@ import { translations } from '../translations';
 import { motion, useMotionValue, useTransform } from 'motion/react';
 import { useAuth } from '../context/AuthContext';
 import { getSupplierDisplayName } from '../utils/supplierUtils';
+import { isProductOwnedBySupplierUid } from '../utils/productOwnership';
 
 const DEFAULT_PRODUCT_IMAGE = 'https://images.unsplash.com/photo-1509391365360-2e959784a276?auto=format&fit=crop&q=80&w=800';
 
@@ -38,15 +39,9 @@ export const ProductCard: React.FC<ProductCardProps> = ({
   const primarySupplier = product.suppliers?.[0];
   const isVerified = primarySupplier?.verified;
   const supplierName = getSupplierDisplayName(primarySupplier, isAr);
-  const userUid = String(user?.uid || '').trim();
   const isOwner =
     user?.type === 'admin' ||
-    (user?.type === 'supplier' &&
-      Boolean(userUid) &&
-      (String(product.supplierId || '').trim() === userUid ||
-        String((product as any).supplier_id || '').trim() === userUid ||
-        String((product as any).supplier || '').trim() === userUid ||
-        Boolean(product.suppliers?.some(s => String(s?.id || '').trim() === userUid))));
+    (user?.type === 'supplier' && isProductOwnedBySupplierUid(product, user.uid));
 
   // Swipe gesture state & motion values
   const x = useMotionValue(0);

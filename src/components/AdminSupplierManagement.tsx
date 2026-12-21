@@ -5,6 +5,7 @@ import { translations } from '../translations';
 import { motion, AnimatePresence } from 'motion/react';
 import { updateSupplierStatus } from '../services/firestoreService';
 import { useAuth } from '../context/AuthContext';
+import { doesProductMatchSupplierFilter } from '../utils/productOwnership';
 
 interface AdminSupplierManagementProps {
   lang: 'ar' | 'en';
@@ -344,7 +345,7 @@ export const AdminSupplierManagement: React.FC<AdminSupplierManagementProps> = (
                     <span>{isAr ? 'إدارة المنتجات' : 'Manage Products'}</span>
                     {products && (
                       <span className="bg-white/20 text-white text-[10px] px-1.5 py-0.5 rounded-full font-black">
-                        {products.filter(p => p.supplierId === supplier.id || p.supplierId?.toString() === supplier.id?.toString() || p.suppliers?.some(s => s.id === supplier.id || s.id?.toString() === supplier.id?.toString())).length}
+                        {products.filter(p => doesProductMatchSupplierFilter(p, supplier.id)).length}
                       </span>
                     )}
                   </button>

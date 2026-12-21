@@ -13,6 +13,7 @@ import { getSupplierDisplayName, getSupplierAvatarInitial, isRawUidOrId } from '
 import { classifyInverter } from '../utils/inverterClassification';
 import { formatCleanNumber } from '../utils/dimensionUtils';
 import { applyProductSeo } from '../utils/seo';
+import { isProductOwnedBySupplierUid } from '../utils/productOwnership';
 
 const DEFAULT_PRODUCT_IMAGE = 'https://images.unsplash.com/photo-1509391365360-2e959784a276?auto=format&fit=crop&q=80&w=800';
 
@@ -58,15 +59,9 @@ export const ProductDetail: React.FC<ProductDetailProps> = ({
   const t = translations[lang];
   const isAr = lang === 'ar';
   const isWishlisted = isInWishlist(product.id);
-  const userUid = String(user?.uid || '').trim();
   const isOwner =
     user?.type === 'admin' ||
-    (user?.type === 'supplier' &&
-      Boolean(userUid) &&
-      (String(product.supplierId || '').trim() === userUid ||
-        String((product as any).supplier_id || '').trim() === userUid ||
-        String((product as any).supplier || '').trim() === userUid ||
-        Boolean(product.suppliers?.some(s => String(s?.id || '').trim() === userUid))));
+    (user?.type === 'supplier' && isProductOwnedBySupplierUid(product, user.uid));
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);

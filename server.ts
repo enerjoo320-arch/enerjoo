@@ -1222,12 +1222,21 @@ async function startServer() {
       ? parsedSuppliers
       : (baseMatch?.suppliers || []);
 
+    const explicitOwnerUid = p.owner_uid !== undefined && p.owner_uid !== null
+      ? String(p.owner_uid).trim()
+      : '';
+
     const resolvedSupplierId = String(
+      explicitOwnerUid ||
       p.supplier_id ||
       p.supplierId ||
       p.supplier ||
       (Array.isArray(suppliers) && suppliers[0]?.id ? suppliers[0].id : '') ||
       ''
+    ).trim();
+
+    const resolvedSupplierField = String(
+      p.supplier || p.supplier_id || p.supplierId || explicitOwnerUid || resolvedSupplierId
     ).trim();
 
     return {
@@ -1258,9 +1267,10 @@ async function startServer() {
       description: notes,
       specs,
       suppliers,
+      owner_uid: explicitOwnerUid || undefined,
       supplierId: resolvedSupplierId,
-      supplier_id: resolvedSupplierId,
-      supplier: resolvedSupplierId,
+      supplier_id: resolvedSupplierField,
+      supplier: resolvedSupplierField,
       _isEdited: isEdited,
       source: p._fromD1 ? 'd1' : (baseMatch ? 'catalog' : 'd1')
     };
@@ -1270,27 +1280,13 @@ async function startServer() {
     return activeCatalogProducts.filter(p => !deletedProductIds.has(String(p.product_id || p.id))).map(normalizeProductRecord);
   }
 
-  // Live Cloudflare D1 Full Partition Harvester (bypasses deployed Worker's hardcoded LIMIT 10 per request)
+  // Live Cloudflare D1 Full Paginated Fetcher (no hardcoded ID prefixes)
   let liveD1ProductsCache = new Map<string, any>();
   let lastD1CacheTime = 0;
   let d1FetchInFlight: Promise<Map<string, any>> | null = null;
   const D1_CACHE_TTL_MS = 60_000;
-
-  const D1_PARTITIONS = [
-    "",
-    "PROD-1789",
-    "PROD-1790081", "PROD-1790082", "PROD-1790083", "PROD-1790085", "PROD-1790086", "PROD-1790087",
-    "PROD-1790193", "PROD-1790194", "PROD-1790195", "PROD-1790196",
-    "PROD-179028",
-    "PROD-179052",
-    "PROD-179092",
-    "PROD-17910",
-    "PROD-17913",
-    "PROD-17914",
-    "PROD-17917",
-    "PROD-1792",
-    "PROD-1793"
-  ];
+  const D1_PAGE_LIMIT = 200;
+  const D1_MAX_PAGES = 50;
 
   async function fetchAllLiveD1Products(forceRefresh = false): Promise<Map<string, any>> {
     const now = Date.now();
@@ -1303,39 +1299,62 @@ async function startServer() {
 
     d1FetchInFlight = (async () => {
       const discovered = new Map<string, any>();
+      const seenRawIds = new Set<string>();
+      let fetchFailed = false;
 
-      async function fetchPartition(q: string, depth = 0): Promise<void> {
+      for (let page = 1; page <= D1_MAX_PAGES; page++) {
         try {
-          const url = q ? `${CF_WORKER_API}/products?q=${encodeURIComponent(q)}` : `${CF_WORKER_API}/products`;
-          const r = await fetch(url, { signal: AbortSignal.timeout(4500) });
-          if (!r.ok) return;
+          const url = `${CF_WORKER_API}/products?limit=${D1_PAGE_LIMIT}&page=${page}`;
+          const r = await fetch(url, { signal: AbortSignal.timeout(8000) });
+          if (!r.ok) {
+            fetchFailed = page === 1;
+            break;
+          }
           const d: any = await r.json();
-          const prods = Array.isArray(d.products) ? d.products : [];
+          const prods = Array.isArray(d?.products) ? d.products : [];
+          if (prods.length === 0) break;
+
+          let newItemsAdded = 0;
           for (const item of prods) {
-            const id = String(item.product_id || item.id || '');
-            if (id && !deletedProductIds.has(id)) {
+            const id = String(item?.product_id ?? item?.id ?? '').trim();
+            if (!id) continue;
+            if (!seenRawIds.has(id)) {
+              seenRawIds.add(id);
+              newItemsAdded++;
+            }
+            if (!deletedProductIds.has(id)) {
               const edited = editedProductsMap.get(id);
               discovered.set(id, { ...item, ...(edited || {}), _fromD1: true });
             }
           }
-          // If a prefix partition hits the Worker's 10-item cap, subdivide by digits 0-9
-          if (q && prods.length >= 10 && depth < 2) {
-            const digits = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
-            await Promise.all(digits.map(dg => fetchPartition(q + dg, depth + 1)));
+
+          // Guard against a legacy Worker ignoring `page`/`limit` and repeating the same rows
+          if (newItemsAdded === 0) break;
+          if (d?.has_more === false) break;
+          if (typeof d?.total === 'number' && Number.isFinite(d.total) && seenRawIds.size >= d.total) break;
+          const effectiveLimit = typeof d?.limit === 'number' && d.limit > 0 ? d.limit : D1_PAGE_LIMIT;
+          if (prods.length < effectiveLimit) break;
+        } catch (err) {
+          if (page === 1) {
+            fetchFailed = true;
+            console.warn("Could not fetch live D1 products page 1:", err);
           }
-        } catch {
-          // Ignore single partition network error
+          break;
         }
       }
 
-      await Promise.all(D1_PARTITIONS.map(q => fetchPartition(q)));
-
-      // Preserve locally created/edited non-deleted products so D1 cache refresh never wipes supplier additions
+      // Overlay confirmed edited products ONLY when the product still exists in D1
       for (const [id, editedProd] of editedProductsMap.entries()) {
-        if (id && !deletedProductIds.has(id)) {
-          const current = discovered.get(id) || {};
+        if (id && !deletedProductIds.has(id) && discovered.has(id)) {
+          const current = discovered.get(id)!;
           discovered.set(id, { ...current, ...editedProd, _fromD1: true });
         }
+      }
+
+      // Don't replace a healthy cache with an empty result when Worker is momentarily unreachable
+      if (fetchFailed && discovered.size === 0 && liveD1ProductsCache.size > 0) {
+        d1FetchInFlight = null;
+        return liveD1ProductsCache;
       }
 
       liveD1ProductsCache = discovered;
@@ -1385,11 +1404,11 @@ async function startServer() {
       console.warn("Notice: could not reach remote Cloudflare Worker for authoritative products:", cfErr);
     }
 
-    // 2. Overlay locally created/edited products that are not deleted
+    // 2. Overlay locally edited products ONLY for records confirmed present in D1
     for (const [id, editedProd] of editedProductsMap.entries()) {
-      if (!deletedProductIds.has(id)) {
-        const current = productsMap.get(id) || {};
-        productsMap.set(id, normalizeProductRecord({ ...current, ...editedProd }));
+      if (!deletedProductIds.has(id) && productsMap.has(id)) {
+        const current = productsMap.get(id)!;
+        productsMap.set(id, normalizeProductRecord({ ...current, ...editedProd, _fromD1: true }));
       }
     }
 
@@ -1558,11 +1577,11 @@ ${urls.join("\n")}
         console.warn("Notice: could not reach remote Cloudflare Worker:", cfErr);
       }
 
-      // 2. Overlay locally created/edited products that are not deleted
+      // 2. Overlay locally edited products ONLY for records confirmed present in D1 (never resurrect deleted D1 rows)
       for (const [id, editedProd] of editedProductsMap.entries()) {
-        if (!deletedProductIds.has(id)) {
-          const current = productsMap.get(id) || {};
-          productsMap.set(id, normalizeProductRecord({ ...current, ...editedProd }));
+        if (!deletedProductIds.has(id) && productsMap.has(id)) {
+          const current = productsMap.get(id)!;
+          productsMap.set(id, normalizeProductRecord({ ...current, ...editedProd, _fromD1: true }));
         }
       }
 
@@ -1622,11 +1641,13 @@ ${urls.join("\n")}
       }
 
       const totalCount = mergedProducts.length;
-      const limitParam = req.query.limit ? parseInt(String(req.query.limit), 10) : undefined;
-      const pageParam = req.query.page ? parseInt(String(req.query.page), 10) : 1;
-      if (limitParam && limitParam > 0) {
-        const offset = Math.max(0, (pageParam - 1) * limitParam);
-        mergedProducts = mergedProducts.slice(offset, offset + limitParam);
+      const rawLimit = req.query.limit ? parseInt(String(req.query.limit), 10) : undefined;
+      const effectiveLimit = rawLimit && Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : totalCount || 1;
+      const rawPage = req.query.page ? parseInt(String(req.query.page), 10) : 1;
+      const pageParam = Number.isFinite(rawPage) && rawPage > 0 ? rawPage : 1;
+      const offset = rawLimit && rawLimit > 0 ? Math.max(0, (pageParam - 1) * rawLimit) : 0;
+      if (rawLimit && rawLimit > 0) {
+        mergedProducts = mergedProducts.slice(offset, offset + rawLimit);
       }
 
       return res.json({
@@ -1634,6 +1655,10 @@ ${urls.join("\n")}
         ok: true,
         count: mergedProducts.length,
         total: totalCount,
+        page: pageParam,
+        limit: rawLimit && rawLimit > 0 ? rawLimit : effectiveLimit,
+        offset,
+        has_more: rawLimit && rawLimit > 0 ? offset + mergedProducts.length < totalCount : false,
         d1_count: liveD1ProductsCache.size,
         deleted_ids: Array.from(deletedProductIds),
         products: mergedProducts
@@ -1654,47 +1679,55 @@ ${urls.join("\n")}
   // GET /api/products/:productId - Fetch single product
   app.get("/api/products/:productId", async (req, res) => {
     const { productId } = req.params;
-    const pIdStr = String(productId);
+    const pIdStr = String(productId).trim();
     if (deletedProductIds.has(pIdStr)) {
       return res.status(404).json({ success: false, error: `Product deleted: ${productId}` });
     }
     try {
-      // 1. Check local edited products first
-      if (editedProductsMap.has(pIdStr)) {
-        return res.json({
-          success: true,
-          ok: true,
-          product: normalizeProductRecord(editedProductsMap.get(pIdStr))
+      // 1. Direct authoritative lookup from Cloudflare Worker D1 (/products/:productId)
+      try {
+        const directRes = await fetch(`${CF_WORKER_API}/products/${encodeURIComponent(pIdStr)}`, {
+          signal: AbortSignal.timeout(5000)
         });
+        if (directRes.ok) {
+          const directData: any = await directRes.json().catch(() => null);
+          const foundDirect =
+            directData?.product ||
+            directData?.data ||
+            (directData?.product_id ? directData : null);
+          if (foundDirect && typeof foundDirect === "object") {
+            const canonicalId = String(foundDirect.product_id ?? foundDirect.id ?? pIdStr).trim();
+            if (deletedProductIds.has(canonicalId)) {
+              return res.status(404).json({ success: false, error: `Product deleted: ${productId}` });
+            }
+            const editedData = editedProductsMap.has(canonicalId) ? editedProductsMap.get(canonicalId) : null;
+            liveD1ProductsCache.set(canonicalId, { ...foundDirect, ...(editedData || {}), _fromD1: true });
+            return res.json({
+              success: true,
+              ok: true,
+              product: normalizeProductRecord({ ...foundDirect, ...(editedData || {}), _fromD1: true })
+            });
+          }
+        } else if (directRes.status === 404) {
+          // Confirmed deleted/missing in D1: do NOT resurrect from editedProductsMap
+          liveD1ProductsCache.delete(pIdStr);
+          return res.status(404).json({ success: false, error: `Product not found: ${productId}` });
+        }
+      } catch {
+        // Worker temporarily unreachable — fall back to last confirmed live D1 cache / catalog below
       }
 
-      // 2. Check live D1 cache + local catalog merged
+      // 2. Fallback to confirmed live D1 cache + local catalog (overlay editedProductsMap only if present)
       const d1Map = await fetchAllLiveD1Products();
       const foundD1 = d1Map.get(pIdStr);
       const foundLocal = activeCatalogProducts.find(p => String(p.product_id) === pIdStr || String(p.id) === pIdStr);
       if (foundD1 || foundLocal) {
+        const editedData = editedProductsMap.has(pIdStr) ? editedProductsMap.get(pIdStr) : null;
         return res.json({
           success: true,
           ok: true,
-          product: normalizeProductRecord({ ...(foundLocal || {}), ...(foundD1 || {}) })
+          product: normalizeProductRecord({ ...(foundLocal || {}), ...(foundD1 || {}), ...(editedData || {}) })
         });
-      }
-
-      // 3. Fallback: targeted search in remote D1 by product_id query
-      try {
-        const listRes = await fetch(`${CF_WORKER_API}/products?q=${encodeURIComponent(pIdStr)}`, { signal: AbortSignal.timeout(3500) });
-        if (listRes.ok) {
-          const listData: any = await listRes.json();
-          if (Array.isArray(listData.products)) {
-            const foundInList = listData.products.find((p: any) => String(p.product_id) === pIdStr || String(p.id) === pIdStr);
-            if (foundInList) {
-              liveD1ProductsCache.set(pIdStr, { ...foundInList, _fromD1: true });
-              return res.json({ success: true, ok: true, product: normalizeProductRecord({ ...foundInList, _fromD1: true }) });
-            }
-          }
-        }
-      } catch {
-        // Fallback
       }
 
       return res.status(404).json({ success: false, error: `Product not found: ${productId}` });
@@ -1914,39 +1947,45 @@ ${urls.join("\n")}
       };
     }
 
-    // Verify RS256 cryptographic signature against Google's official public certificates
+    // Verify RS256 cryptographic signature against Google's official public certificates (fail-closed)
     const certs = await getGoogleSecureTokenCerts();
-    if (certs) {
-      const certPem = certs[header.kid];
-      if (!certPem) {
+    if (!certs) {
+      return {
+        allowed: false,
+        status: 503,
+        code: "AUTH_KEYS_UNAVAILABLE",
+        message: "تعذر الوصول إلى مفاتيح التحقق من الهوية حالياً. يرجى إعادة المحاولة."
+      };
+    }
+    const certPem = certs[header.kid];
+    if (!certPem) {
+      return {
+        allowed: false,
+        status: 401,
+        code: "UNAUTHORIZED",
+        message: "مفتاح توقيع رمز المصادقة غير معتمد."
+      };
+    }
+    try {
+      const verifier = crypto.createVerify("RSA-SHA256");
+      verifier.update(`${parts[0]}.${parts[1]}`);
+      verifier.end();
+      const sigValid = verifier.verify(certPem, Buffer.from(parts[2], "base64url"));
+      if (!sigValid) {
         return {
           allowed: false,
           status: 401,
           code: "UNAUTHORIZED",
-          message: "مفتاح توقيع رمز المصادقة غير معتمد."
+          message: "توقيع رمز المصادقة غير صالح."
         };
       }
-      try {
-        const verifier = crypto.createVerify("RSA-SHA256");
-        verifier.update(`${parts[0]}.${parts[1]}`);
-        verifier.end();
-        const sigValid = verifier.verify(certPem, Buffer.from(parts[2], "base64url"));
-        if (!sigValid) {
-          return {
-            allowed: false,
-            status: 401,
-            code: "UNAUTHORIZED",
-            message: "توقيع رمز المصادقة غير صالح."
-          };
-        }
-      } catch {
-        return {
-          allowed: false,
-          status: 401,
-          code: "UNAUTHORIZED",
-          message: "فشل التحقق من توقيع رمز المصادقة."
-        };
-      }
+    } catch {
+      return {
+        allowed: false,
+        status: 401,
+        code: "UNAUTHORIZED",
+        message: "فشل التحقق من توقيع رمز المصادقة."
+      };
     }
 
     const uid = payload.sub.trim();
@@ -2113,10 +2152,16 @@ ${urls.join("\n")}
   }
 
   /**
-   * Resolves the authoritative owner (`supplier_id` / `supplierId` / `supplier`) of an existing product.
+   * Resolves the authoritative owner (`owner_uid`, then legacy `supplier_id` / `supplierId` / `supplier`).
    */
   function extractProductSupplierOwnerId(product: any): string {
     if (!product || typeof product !== "object") return "";
+    const ownerUid = product.owner_uid !== undefined && product.owner_uid !== null
+      ? String(product.owner_uid).trim()
+      : "";
+    if (ownerUid) {
+      return ownerUid;
+    }
     const directOwner =
       product.supplier_id ||
       product.supplierId ||
@@ -2141,6 +2186,13 @@ ${urls.join("\n")}
   function isProductOwnedBySupplier(product: any, supplierUid: string): boolean {
     const cleanUid = String(supplierUid || "").trim();
     if (!cleanUid || !product) return false;
+    const explicitOwnerUid = product.owner_uid !== undefined && product.owner_uid !== null
+      ? String(product.owner_uid).trim()
+      : "";
+    // If owner_uid is explicitly set on the record, it is the single authoritative owner
+    if (explicitOwnerUid) {
+      return explicitOwnerUid === cleanUid;
+    }
     const ownerId = extractProductSupplierOwnerId(product);
     if (ownerId && ownerId === cleanUid) return true;
     if (Array.isArray(product.suppliers)) {
@@ -2163,6 +2215,22 @@ ${urls.join("\n")}
 
     if (liveD1ProductsCache.has(pId)) {
       return liveD1ProductsCache.get(pId);
+    }
+
+    // Direct authoritative lookup from Cloudflare Worker D1 first
+    try {
+      const directRes = await fetch(`${CF_WORKER_API}/products/${encodeURIComponent(pId)}`, {
+        signal: AbortSignal.timeout(5000)
+      });
+      if (directRes.ok) {
+        const directJson: any = await directRes.json().catch(() => null);
+        const directProd = directJson?.product || (directJson?.product_id ? directJson : null);
+        if (directProd && String(directProd.product_id || directProd.id || "").trim() === pId) {
+          return directProd;
+        }
+      }
+    } catch {
+      // Fall back to paginated cache lookup below
     }
 
     try {
@@ -2216,9 +2284,21 @@ ${urls.join("\n")}
 
       const body = numericValidation.normalizedPayload;
       const rawId = body.product_id ? String(body.product_id).trim() : "";
-      const newId = isValidProductId(rawId)
-        ? rawId
-        : `PROD-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`.toUpperCase();
+      let newId = "";
+      if (isValidProductId(rawId)) {
+        newId = rawId;
+      } else {
+        for (let attempt = 0; attempt < 10; attempt++) {
+          const candidate = `PROD-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`.toUpperCase();
+          if (!deletedProductIds.has(candidate)) {
+            newId = candidate;
+            break;
+          }
+        }
+        if (!newId) {
+          newId = `PROD-${Date.now()}-${Math.random().toString(36).substring(2, 10)}`.toUpperCase();
+        }
+      }
 
       // Prevent a Supplier from overwriting an existing product belonging to another supplier via POST
       const existingProduct = await findExistingProductForOwnershipCheck(newId);
@@ -2235,11 +2315,26 @@ ${urls.join("\n")}
         }
       }
 
-      // Enforce authoritative supplier_id and verified flag on server side (never trust client-supplied supplier_id for suppliers)
+      // Enforce authoritative owner_uid and supplier_id on server side
+      // Preserve existingProduct.owner_uid when admin upserts an existing product
+      const existingOwnerUid = existingProduct?.owner_uid ? String(existingProduct.owner_uid).trim() : "";
+      const authoritativeOwnerUid =
+        authCheck.role === "supplier"
+          ? authCheck.uid!
+          : (existingOwnerUid || String(body.owner_uid || authCheck.uid || "").trim());
+
       const authoritativeSupplierId =
         authCheck.role === "supplier"
           ? authCheck.uid!
-          : String(body.supplier_id || body.supplierId || body.supplier || authCheck.uid || "").trim();
+          : String(
+              body.supplier_id ||
+              body.supplierId ||
+              body.supplier ||
+              existingOwnerUid ||
+              existingProduct?.supplier ||
+              authCheck.uid ||
+              ""
+            ).trim();
 
       const resolvedSuppliersArray = Array.isArray(body.suppliers) && body.suppliers.length > 0
         ? body.suppliers.map((s: any) => ({
@@ -2263,12 +2358,13 @@ ${urls.join("\n")}
         product_id: newId,
         model: body.model || body.name || newId,
         name: body.name || body.model || newId,
+        owner_uid: authoritativeOwnerUid,
         supplier_id: authoritativeSupplierId,
         supplierId: authoritativeSupplierId,
         supplier: authoritativeSupplierId,
         suppliers: resolvedSuppliersArray,
         verified: true,
-        created_at: new Date().toISOString(),
+        created_at: existingProduct?.created_at || new Date().toISOString(),
         updated_at: new Date().toISOString()
       };
 
@@ -2282,9 +2378,10 @@ ${urls.join("\n")}
           : newProduct.suppliers
       };
 
-      // Forward to Cloudflare Worker with Authorization Bearer header
+      // Strictly forward to Cloudflare Worker and require confirmed D1 persistence before returning 201
+      let cfRes: Response;
       try {
-        let cfRes = await fetch(`${CF_WORKER_API}/products`, {
+        cfRes = await fetch(`${CF_WORKER_API}/products`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -2309,38 +2406,88 @@ ${urls.join("\n")}
             signal: AbortSignal.timeout(10000)
           });
         }
-
-        if (cfRes.status === 401 || cfRes.status === 403) {
-          const errJson: any = await cfRes.json().catch(() => null);
-          if (
-            errJson?.error?.code === "SUPPLIER_NOT_VERIFIED" ||
-            errJson?.error?.code === "SUPPLIER_REJECTED" ||
-            errJson?.error?.code === "PRODUCT_OWNERSHIP_FORBIDDEN" ||
-            errJson?.error?.code === "CUSTOMER_FORBIDDEN"
-          ) {
-            return res.status(403).json(errJson);
-          }
-        } else if (cfRes.status === 400) {
-          const errJson: any = await cfRes.json().catch(() => null);
-          if (errJson) {
-            return res.status(400).json(errJson);
-          }
-        }
-      } catch (cfErr) {
-        console.warn("Could not push new product to Cloudflare Worker:", cfErr);
+      } catch (cfErr: any) {
+        const isTimeout = cfErr?.name === "TimeoutError" || cfErr?.name === "AbortError";
+        console.error("Failed to reach Cloudflare Worker on POST /api/products:", cfErr);
+        return res.status(isTimeout ? 504 : 502).json({
+          ok: false,
+          success: false,
+          persisted_to_d1: false,
+          error: {
+            code: isTimeout ? "WORKER_TIMEOUT" : "WORKER_UNREACHABLE",
+            message: isTimeout
+              ? "انتهت مهلة الاتصال بقاعدة البيانات (Cloudflare D1). لم يتم حفظ المنتج."
+              : "تعذر الاتصال بخادم قاعدة البيانات (Cloudflare D1). لم يتم حفظ المنتج."
+          },
+          message: isTimeout
+            ? "انتهت مهلة الاتصال بقاعدة البيانات (Cloudflare D1). لم يتم حفظ المنتج."
+            : "تعذر الاتصال بخادم قاعدة البيانات (Cloudflare D1). لم يتم حفظ المنتج."
+        });
       }
 
-      // If this ID was previously marked as deleted, unmark it
-      if (deletedProductIds.has(newId)) {
-        deletedProductIds.delete(newId);
+      if (!cfRes.ok) {
+        const rawErrText = await cfRes.text().catch(() => "");
+        let errJson: any = null;
+        try {
+          errJson = rawErrText ? JSON.parse(rawErrText) : null;
+        } catch {
+          errJson = null;
+        }
+        const statusToReturn = cfRes.status >= 500 ? 502 : cfRes.status;
+        return res.status(statusToReturn).json(
+          errJson && typeof errJson === "object"
+            ? { ...errJson, ok: false, success: false, persisted_to_d1: false }
+            : {
+                ok: false,
+                success: false,
+                persisted_to_d1: false,
+                error: {
+                  code: "D1_WRITE_FAILED",
+                  message: `فشل حفظ المنتج في قاعدة البيانات (HTTP ${cfRes.status}). لم يتم إجراء أي حفظ محلي.`
+                },
+                message: `فشل حفظ المنتج في قاعدة البيانات (HTTP ${cfRes.status}). لم يتم إجراء أي حفظ محلي.`
+              }
+        );
+      }
+
+      const cfJson: any = await cfRes.json().catch(() => null);
+      if (cfJson && (cfJson.ok === false || cfJson.success === false)) {
+        return res.status(502).json({
+          ...cfJson,
+          ok: false,
+          success: false,
+          persisted_to_d1: false,
+          error: cfJson.error || {
+            code: "D1_WRITE_REJECTED",
+            message: "لم تؤكد قاعدة البيانات حفظ المنتج."
+          }
+        });
+      }
+
+      const confirmedId = String(cfJson?.product_id || newId).trim();
+      const confirmedOwnerUid = cfJson?.owner_uid || authoritativeOwnerUid;
+      const confirmedSupplier = cfJson?.supplier || cfJson?.supplier_id || authoritativeSupplierId;
+
+      // Update local caches ONLY after D1 confirms durable save
+      if (deletedProductIds.has(confirmedId)) {
+        deletedProductIds.delete(confirmedId);
         await saveDeletedProducts();
       }
 
-      const normalizedProduct = normalizeProductRecord({ ...newProduct, _isEdited: true, _fromD1: true });
+      const normalizedProduct = normalizeProductRecord({
+        ...newProduct,
+        product_id: confirmedId,
+        id: confirmedId,
+        owner_uid: confirmedOwnerUid,
+        supplier: confirmedSupplier,
+        supplier_id: confirmedSupplier,
+        supplierId: confirmedOwnerUid || confirmedSupplier,
+        _isEdited: true,
+        _fromD1: true
+      });
 
-      // Add/update in local catalog without duplicating
       const existingIdx = activeCatalogProducts.findIndex(
-        p => String(p.product_id) === newId || String(p.id) === newId
+        p => String(p.product_id) === confirmedId || String(p.id) === confirmedId
       );
       if (existingIdx >= 0) {
         activeCatalogProducts[existingIdx] = normalizedProduct;
@@ -2348,15 +2495,22 @@ ${urls.join("\n")}
         activeCatalogProducts.unshift(normalizedProduct);
       }
 
-      // Also persist in editedProductsMap & liveD1ProductsCache so GET /api/products immediately reflects it
-      editedProductsMap.set(newId, normalizedProduct);
+      editedProductsMap.set(confirmedId, normalizedProduct);
       await saveEditedProducts();
-      liveD1ProductsCache.set(newId, { ...normalizedProduct, _fromD1: true });
+      liveD1ProductsCache.set(confirmedId, { ...normalizedProduct, _fromD1: true });
 
-      res.status(201).json({ success: true, ok: true, product_id: newId, product: normalizedProduct });
+      res.status(201).json({
+        success: true,
+        ok: true,
+        persisted_to_d1: true,
+        product_id: confirmedId,
+        owner_uid: confirmedOwnerUid,
+        supplier_id: confirmedSupplier,
+        product: normalizedProduct
+      });
     } catch (err: any) {
       console.error("Error in POST /api/products:", err);
-      res.status(500).json({ success: false, error: "Failed to create product" });
+      res.status(500).json({ success: false, ok: false, persisted_to_d1: false, error: "Failed to create product" });
     }
   });
 
@@ -2425,7 +2579,13 @@ ${urls.join("\n")}
 
       const safeBody = numericValidation.normalizedPayload;
 
-      // Never allow a supplier to alter product ownership (supplier_id / supplierId / supplier) during update
+      // Never allow a supplier or absent payload field to alter existing product ownership
+      const existingOwnerUid = existing.owner_uid ? String(existing.owner_uid).trim() : "";
+      const authoritativeOwnerUid =
+        authCheck.role === "supplier"
+          ? authCheck.uid!
+          : (existingOwnerUid || String(safeBody.owner_uid || "").trim());
+
       const authoritativeSupplierId =
         authCheck.role === "supplier"
           ? authCheck.uid!
@@ -2438,6 +2598,9 @@ ${urls.join("\n")}
               ""
             ).trim();
 
+      if (authoritativeOwnerUid) {
+        safeBody.owner_uid = authoritativeOwnerUid;
+      }
       safeBody.supplier_id = authoritativeSupplierId;
       safeBody.supplierId = authoritativeSupplierId;
       safeBody.supplier = authoritativeSupplierId;
@@ -2458,9 +2621,10 @@ ${urls.join("\n")}
           : safeBody.suppliers
       };
 
-      // Forward to Cloudflare Worker with Authorization Bearer header
+      // Strictly forward to Cloudflare Worker and require confirmed D1 persistence before returning 200
+      let cfRes: Response;
       try {
-        const cfRes = await fetch(`${CF_WORKER_API}/products/${encodeURIComponent(productId)}`, {
+        cfRes = await fetch(`${CF_WORKER_API}/products/${encodeURIComponent(productId)}`, {
           method: req.method === "PATCH" ? "PATCH" : "PUT",
           headers: {
             "Content-Type": "application/json",
@@ -2470,15 +2634,66 @@ ${urls.join("\n")}
           body: JSON.stringify(workerUpdatePayload),
           signal: AbortSignal.timeout(10000)
         });
-        if (cfRes.status === 400) {
-          const errJson: any = await cfRes.json().catch(() => null);
-          if (errJson) {
-            return res.status(400).json(errJson);
-          }
-        }
-      } catch {
-        // Continue with local update
+      } catch (cfErr: any) {
+        const isTimeout = cfErr?.name === "TimeoutError" || cfErr?.name === "AbortError";
+        console.error(`Failed to reach Cloudflare Worker on ${req.method} /api/products/${productId}:`, cfErr);
+        return res.status(isTimeout ? 504 : 502).json({
+          ok: false,
+          success: false,
+          persisted_to_d1: false,
+          error: {
+            code: isTimeout ? "WORKER_TIMEOUT" : "WORKER_UNREACHABLE",
+            message: isTimeout
+              ? "انتهت مهلة الاتصال بقاعدة البيانات (Cloudflare D1). لم يتم حفظ التعديل."
+              : "تعذر الاتصال بخادم قاعدة البيانات (Cloudflare D1). لم يتم حفظ التعديل."
+          },
+          message: isTimeout
+            ? "انتهت مهلة الاتصال بقاعدة البيانات (Cloudflare D1). لم يتم حفظ التعديل."
+            : "تعذر الاتصال بخادم قاعدة البيانات (Cloudflare D1). لم يتم حفظ التعديل."
+        });
       }
+
+      if (!cfRes.ok) {
+        const rawErrText = await cfRes.text().catch(() => "");
+        let errJson: any = null;
+        try {
+          errJson = rawErrText ? JSON.parse(rawErrText) : null;
+        } catch {
+          errJson = null;
+        }
+        const statusToReturn = cfRes.status >= 500 ? 502 : cfRes.status;
+        return res.status(statusToReturn).json(
+          errJson && typeof errJson === "object"
+            ? { ...errJson, ok: false, success: false, persisted_to_d1: false }
+            : {
+                ok: false,
+                success: false,
+                persisted_to_d1: false,
+                error: {
+                  code: "D1_UPDATE_FAILED",
+                  message: `فشل تحديث المنتج في قاعدة البيانات (HTTP ${cfRes.status}). لم يتم إجراء أي تعديل محلي.`
+                },
+                message: `فشل تحديث المنتج في قاعدة البيانات (HTTP ${cfRes.status}). لم يتم إجراء أي تعديل محلي.`
+              }
+        );
+      }
+
+      const cfJson: any = await cfRes.json().catch(() => null);
+      if (cfJson && (cfJson.ok === false || cfJson.success === false)) {
+        return res.status(502).json({
+          ...cfJson,
+          ok: false,
+          success: false,
+          persisted_to_d1: false,
+          error: cfJson.error || {
+            code: "D1_UPDATE_REJECTED",
+            message: "لم تؤكد قاعدة البيانات تحديث المنتج."
+          }
+        });
+      }
+
+      const confirmedOwnerUid = cfJson?.owner_uid || existingOwnerUid || authoritativeOwnerUid || undefined;
+      const confirmedSupplier = cfJson?.supplier || cfJson?.supplier_id || authoritativeSupplierId;
 
       if (deletedProductIds.has(productId)) {
         deletedProductIds.delete(productId);
@@ -2490,9 +2705,10 @@ ${urls.join("\n")}
         ...safeBody,
         product_id: productId,
         id: existing.id || productId,
-        supplier_id: authoritativeSupplierId,
-        supplierId: authoritativeSupplierId,
-        supplier: authoritativeSupplierId,
+        owner_uid: confirmedOwnerUid,
+        supplier_id: confirmedSupplier,
+        supplierId: confirmedOwnerUid || confirmedSupplier,
+        supplier: confirmedSupplier,
         specs: {
           ...(existing.specs || {}),
           ...(safeBody.specs || {})
@@ -2502,7 +2718,7 @@ ${urls.join("\n")}
 
       const normalized = normalizeProductRecord(mergedPayload);
 
-      // Update local catalog
+      // Update local caches ONLY after D1 confirms durable update
       const existingIdx = activeCatalogProducts.findIndex(p => String(p.product_id) === productId || String(p.id) === productId);
       if (existingIdx >= 0) {
         activeCatalogProducts[existingIdx] = normalized;
@@ -2510,17 +2726,21 @@ ${urls.join("\n")}
         activeCatalogProducts.push(normalized);
       }
 
-      // Persist in editedProductsMap
       editedProductsMap.set(productId, normalized);
       await saveEditedProducts();
-
-      // Ensure live cache also holds the edited record so remote fetch doesn't overwrite it
       liveD1ProductsCache.set(productId, { ...normalized, _fromD1: true });
 
-      res.json({ success: true, ok: true, product: normalized });
+      res.json({
+        success: true,
+        ok: true,
+        persisted_to_d1: true,
+        owner_uid: confirmedOwnerUid,
+        supplier_id: confirmedSupplier,
+        product: normalized
+      });
     } catch (err: any) {
       console.error(`Error in ${req.method} /api/products/${productId}:`, err);
-      res.status(500).json({ success: false, error: "Failed to update product" });
+      res.status(500).json({ success: false, ok: false, persisted_to_d1: false, error: "Failed to update product" });
     }
   };
 
@@ -3367,8 +3587,10 @@ ${urls.join("\n")}
     expressRes: express.Response
   ) {
     if (
-      cfRes.status === 503 &&
-      (rawBodyText.includes("FIRESTORE_SERVICE_ERROR") || rawBodyText.includes("اعتماد المورد"))
+      !cfRes.ok &&
+      (rawBodyText.includes("FIRESTORE_SERVICE_ERROR") ||
+        rawBodyText.includes("اعتماد المورد") ||
+        rawBodyText.includes("AUTH_DATA_UNAVAILABLE"))
     ) {
       return expressRes.status(503).json({
         success: false,

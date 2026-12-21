@@ -35,6 +35,7 @@ export type DimensionUnit = 'mm' | 'cm' | 'm';
 
 export interface Product {
   id: string | number;
+  product_id?: string;
   name: string;
   nameAr: string;
   brand: string;
@@ -54,6 +55,9 @@ export interface Product {
   image_url?: string;
   additionalImages?: string[];
   supplierId: string | number;
+  supplier_id?: string | number;
+  supplier?: string;
+  owner_uid?: string;
   datasheetUrl?: string;
   specs: Record<string, any>;
   suppliers: Supplier[];

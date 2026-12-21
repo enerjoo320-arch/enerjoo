@@ -88,7 +88,9 @@ export const filterDeletedProducts = (products: Product[]): Product[] => {
   if (deletedSet.size === 0) return products;
   return products.filter(p => {
     const cId = getCanonicalProductId(p);
-    return !deletedSet.has(cId) && !deletedSet.has(String(p.id)) && !deletedSet.has(String((p as any).product_id));
+    // Only check the canonical product_id (or id when product_id is absent) to avoid
+    // SQLite autoincrement numeric `id` (1..100) colliding with legacy deleted IDs.
+    return Boolean(cId) && !deletedSet.has(cId);
   });
 };
 
@@ -100,7 +102,7 @@ export const deduplicateProducts = (products: Product[]): Product[] => {
   for (const item of products) {
     if (!item) continue;
     const canonicalId = getCanonicalProductId(item);
-    if (!canonicalId || deletedSet.has(canonicalId) || deletedSet.has(String(item.id))) {
+    if (!canonicalId || deletedSet.has(canonicalId)) {
       continue;
     }
     const normalizedItem: Product = {
@@ -837,7 +839,11 @@ function mapD1ProductToProduct(d1Item: any): Product {
   const description = d1Item.notes || specs.description || specs.notes || nameAr;
   const notes = d1Item.notes || specs.notes || specs.description || nameAr;
   const image = d1Item.image_url || d1Item.image || baseMatch?.image || resolveDefaultD1Image(category, brand, name);
-  const supplierId = d1Item.supplier_id || d1Item.supplierId || d1Item.supplier || '';
+  const explicitOwnerUid = d1Item.owner_uid !== undefined && d1Item.owner_uid !== null
+    ? String(d1Item.owner_uid).trim()
+    : '';
+  const rawSupplierField = String(d1Item.supplier_id || d1Item.supplierId || d1Item.supplier || '').trim();
+  const supplierId = explicitOwnerUid || rawSupplierField || '';
   const rawUpdatedAt = d1Item.updated_at || d1Item.updatedAt || new Date().toISOString().split('T')[0];
   const updatedAt = formatDateOnly(rawUpdatedAt);
   const datasheetUrl = d1Item.datasheet_url || d1Item.datasheetUrl;
@@ -939,6 +945,7 @@ function mapD1ProductToProduct(d1Item: any): Product {
 
   return {
     id,
+    product_id: d1Item.product_id ? String(d1Item.product_id).trim() : String(id),
     name,
     nameAr,
     brand,
@@ -959,6 +966,9 @@ function mapD1ProductToProduct(d1Item: any): Product {
     image_url: image,
     additionalImages: d1Item.additionalImages || specs.additionalImages || baseMatch?.additionalImages,
     supplierId,
+    supplier_id: d1Item.supplier_id ?? (rawSupplierField || undefined),
+    supplier: d1Item.supplier ?? (rawSupplierField || undefined),
+    owner_uid: explicitOwnerUid || undefined,
     datasheetUrl,
     description,
     notes,
@@ -1182,9 +1192,12 @@ export function mapProductToD1Payload(product: Partial<Product> & { product_id?:
 
   if (product.image) payload.image_url = product.image;
   if ((product as any).image_url) payload.image_url = (product as any).image_url;
-  if (product.supplierId !== undefined) {
-    payload.supplier_id = String(product.supplierId);
-    payload.supplier = String(product.supplierId);
+  if (product.supplierId !== undefined && String(product.supplierId).trim() !== '') {
+    payload.supplier_id = String(product.supplierId).trim();
+    payload.supplier = String(product.supplierId).trim();
+  }
+  if ((product as any).owner_uid !== undefined && String((product as any).owner_uid).trim() !== '') {
+    payload.owner_uid = String((product as any).owner_uid).trim();
   }
   const primarySupplier = product.suppliers?.[0];
   if (primarySupplier) {
@@ -1281,46 +1294,62 @@ export function mapProductToD1Payload(product: Partial<Product> & { product_id?:
 export const getProducts = async (): Promise<Product[]> => {
   const deletedSet = getDeletedProductIds();
   try {
-    const data = await requestProductsApi<{ success?: boolean; ok?: boolean; count?: number; d1_count?: number; deleted_ids?: string[]; products: any[] }>('/products');
-    if (data && Array.isArray(data.deleted_ids)) {
-      for (const delId of data.deleted_ids) {
-        const dStr = String(delId).trim();
-        deletedSet.add(dStr);
-        markProductAsDeleted(dStr);
+    const PAGE_LIMIT = 500;
+    const MAX_PAGES = 50;
+    const rawMap = new Map<string, any>();
+    const seenRawIds = new Set<string>();
+    let receivedResponse = false;
+
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      const data = await requestProductsApi<{
+        success?: boolean;
+        ok?: boolean;
+        count?: number;
+        total?: number;
+        page?: number;
+        limit?: number;
+        has_more?: boolean;
+        d1_count?: number;
+        deleted_ids?: string[];
+        products: any[];
+      }>(`/products?limit=${PAGE_LIMIT}&page=${page}`);
+
+      if (!data || !Array.isArray(data.products)) {
+        break;
       }
+      receivedResponse = true;
+
+      if (page === 1 && Array.isArray(data.deleted_ids)) {
+        for (const delId of data.deleted_ids) {
+          const dStr = String(delId).trim();
+          deletedSet.add(dStr);
+          markProductAsDeleted(dStr);
+        }
+      }
+
+      if (data.products.length === 0) break;
+
+      let newItemsAdded = 0;
+      for (const item of data.products) {
+        const cId = getCanonicalProductId(item);
+        if (!cId) continue;
+        if (!seenRawIds.has(cId)) {
+          seenRawIds.add(cId);
+          newItemsAdded++;
+        }
+        rawMap.set(cId, item);
+      }
+
+      // Guard against legacy backends ignoring `page` and returning the same page repeatedly
+      if (newItemsAdded === 0) break;
+      if (data.has_more === false) break;
+      if (typeof data.total === 'number' && Number.isFinite(data.total) && seenRawIds.size >= data.total) break;
+      const effectiveLimit = typeof data.limit === 'number' && data.limit > 0 ? data.limit : PAGE_LIMIT;
+      if (data.products.length < effectiveLimit) break;
     }
 
-    if (data && Array.isArray(data.products)) {
-      let rawD1List = [...data.products];
-
-      // Only harvest partitions if the response came from a legacy 10-item-capped Worker response without count/d1_count
-      if (rawD1List.length === 10 && !data.d1_count && data.count === undefined) {
-        const partitions = [
-          'PROD-1789',
-          'PROD-1790081', 'PROD-1790082', 'PROD-1790083', 'PROD-1790085', 'PROD-1790086', 'PROD-1790087',
-          'PROD-1790193', 'PROD-1790194', 'PROD-1790195', 'PROD-1790196',
-          'PROD-179028', 'PROD-179052', 'PROD-179092', 'PROD-17910', 'PROD-17913', 'PROD-17914', 'PROD-17917', 'PROD-1792', 'PROD-1793'
-        ];
-        const partMap = new Map<string, any>();
-        for (const p of rawD1List) {
-          const cId = getCanonicalProductId(p);
-          if (cId) partMap.set(cId, p);
-        }
-        await Promise.all(partitions.map(async (q) => {
-          try {
-            const pData = await requestProductsApi<{ products?: any[] }>(`/products?q=${encodeURIComponent(q)}`);
-            for (const item of (pData.products || [])) {
-              const cId = getCanonicalProductId(item);
-              if (cId) partMap.set(cId, item);
-            }
-          } catch {
-            // Ignore partition failure
-          }
-        }));
-        rawD1List = Array.from(partMap.values());
-      }
-
-      const mappedD1 = rawD1List
+    if (receivedResponse) {
+      const mappedD1 = Array.from(rawMap.values())
         .filter(p => {
           const pId = getCanonicalProductId(p);
           return Boolean(pId) && !deletedSet.has(pId);
@@ -1328,7 +1357,7 @@ export const getProducts = async (): Promise<Product[]> => {
         .map(mapD1ProductToProduct)
         .filter(p => {
           const cId = getCanonicalProductId(p);
-          return Boolean(cId) && !deletedSet.has(cId) && !deletedSet.has(String(p.id));
+          return Boolean(cId) && !deletedSet.has(cId);
         });
 
       // D1 is the sole Single Source of Truth - deduplicate strictly by canonical product ID
@@ -1340,7 +1369,7 @@ export const getProducts = async (): Promise<Product[]> => {
         }
       }
 
-      // Overlay locally edited products for records existing in D1
+      // Overlay locally edited products only for records confirmed in D1
       const editedMap = getEditedProducts();
       for (const [rawId, editedProd] of Object.entries(editedMap)) {
         const id = String(rawId).trim();
@@ -1350,6 +1379,8 @@ export const getProducts = async (): Promise<Product[]> => {
             ...existing,
             ...editedProd,
             id: existing.id,
+            product_id: existing.product_id || editedProd.product_id,
+            owner_uid: existing.owner_uid || editedProd.owner_uid,
             specs: {
               ...(existing?.specs || {}),
               ...(editedProd.specs || {})
@@ -1373,15 +1404,19 @@ export const getProducts = async (): Promise<Product[]> => {
  * Returns null if the product is not found or an error occurs.
  */
 export const getProductById = async (productId: string | number): Promise<Product | null> => {
-  const pId = String(productId);
-  if (getDeletedProductIds().has(pId)) {
+  const pId = String(productId).trim();
+  const deletedSet = getDeletedProductIds();
+  if (deletedSet.has(pId)) {
     return null;
   }
 
-  // Check locally edited overrides first
+  // Check locally edited overrides first only if canonical ID matches and is not deleted
   const editedMap = getEditedProducts();
-  if (editedMap[pId] && !getDeletedProductIds().has(pId)) {
-    return editedMap[pId];
+  if (editedMap[pId]) {
+    const editedCanonicalId = getCanonicalProductId(editedMap[pId]) || pId;
+    if (!deletedSet.has(editedCanonicalId)) {
+      return editedMap[pId];
+    }
   }
 
   try {
@@ -1393,7 +1428,8 @@ export const getProductById = async (productId: string | number): Promise<Produc
     }
     if (data && data.product) {
       const prod = mapD1ProductToProduct(data.product);
-      if (getDeletedProductIds().has(String(prod.id))) return null;
+      const canonicalId = getCanonicalProductId(prod);
+      if (!canonicalId || deletedSet.has(canonicalId)) return null;
       return prod;
     }
   } catch {
@@ -1402,9 +1438,12 @@ export const getProductById = async (productId: string | number): Promise<Produc
 
   try {
     const all = await getProducts();
-    const foundInAll = all.find(p => String(p.id) === pId || String((p as any).product_id) === pId);
-    if (foundInAll && !getDeletedProductIds().has(String(foundInAll.id))) {
-      return foundInAll;
+    const foundInAll = all.find(p => getCanonicalProductId(p) === pId || String(p.id) === pId);
+    if (foundInAll) {
+      const canonicalId = getCanonicalProductId(foundInAll);
+      if (canonicalId && !deletedSet.has(canonicalId)) {
+        return foundInAll;
+      }
     }
   } catch {
     // Fallback
@@ -1578,12 +1617,30 @@ const verifyCurrentUserIsAdmin = async (): Promise<void> => {
  */
 export const addProduct = async (product: Omit<Product, 'id'> & { id?: string | number }): Promise<string> => {
   const authInfo = await verifyCurrentSupplierApprovalStatus();
-  const newProductId = (product.id ? String(product.id) : `PROD-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`).toUpperCase();
+  const deletedSet = getDeletedProductIds();
+  let newProductId = '';
+  if (product.id) {
+    newProductId = String(product.id).trim().toUpperCase();
+  } else {
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const candidate = `PROD-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`.toUpperCase();
+      if (!deletedSet.has(candidate)) {
+        newProductId = candidate;
+        break;
+      }
+    }
+    if (!newProductId) {
+      newProductId = `PROD-${Date.now()}-${Math.random().toString(36).substring(2, 10)}`.toUpperCase();
+    }
+  }
   const productWithSupplier =
     authInfo.role === 'supplier'
       ? {
           ...product,
+          owner_uid: authInfo.uid,
           supplierId: authInfo.uid,
+          supplier_id: authInfo.uid,
+          supplier: authInfo.uid,
           suppliers: Array.isArray(product.suppliers) && product.suppliers.length > 0
             ? product.suppliers.map(s => ({ ...s, id: authInfo.uid, verified: true }))
             : undefined,
@@ -1594,17 +1651,19 @@ export const addProduct = async (product: Omit<Product, 'id'> & { id?: string | 
     ...mapProductToD1Payload(productWithSupplier),
     product_id: newProductId,
     ...(authInfo.role === 'supplier'
-      ? { supplier_id: authInfo.uid, supplier: authInfo.uid, supplierId: authInfo.uid }
+      ? { owner_uid: authInfo.uid, supplier_id: authInfo.uid, supplier: authInfo.uid, supplierId: authInfo.uid }
       : {})
   };
 
   let createdId = newProductId;
+  let confirmedOwnerUid = authInfo.role === 'supplier' ? authInfo.uid : (product as any).owner_uid;
   try {
-    const res = await requestProductsApi<{ success?: boolean; ok?: boolean; message?: string; product_id?: string }>('/products', {
+    const res = await requestProductsApi<{ success?: boolean; ok?: boolean; message?: string; product_id?: string; owner_uid?: string }>('/products', {
       method: 'POST',
       body: JSON.stringify(payload)
     });
     createdId = res.product_id || newProductId;
+    if (res.owner_uid) confirmedOwnerUid = res.owner_uid;
   } catch (postErr: any) {
     // If retrying a previous attempt with the same product_id that already reached D1 (409 Conflict),
     // update the existing record in place instead of failing or creating a duplicate.
@@ -1614,13 +1673,14 @@ export const addProduct = async (product: Omit<Product, 'id'> & { id?: string | 
       String(postErr?.message || '').includes('already exists') ||
       String(postErr?.detail || '').includes('already exists');
     if (isConflict) {
-      await requestProductsApi<{ success?: boolean; ok?: boolean }>(
+      const putRes = await requestProductsApi<{ success?: boolean; ok?: boolean; owner_uid?: string }>(
         `/products/${encodeURIComponent(newProductId)}`,
         {
           method: 'PUT',
           body: JSON.stringify({ ...payload, updated_at: new Date().toISOString() })
         }
       );
+      if (putRes?.owner_uid) confirmedOwnerUid = putRes.owner_uid;
       createdId = newProductId;
     } else {
       throw postErr;
@@ -1628,7 +1688,12 @@ export const addProduct = async (product: Omit<Product, 'id'> & { id?: string | 
   }
 
   unmarkProductAsDeleted(createdId);
-  saveEditedProduct(createdId, { ...productWithSupplier, id: createdId });
+  saveEditedProduct(createdId, {
+    ...productWithSupplier,
+    id: createdId,
+    product_id: createdId,
+    ...(confirmedOwnerUid ? { owner_uid: confirmedOwnerUid } : {})
+  });
   await notifyProductListeners();
   return createdId;
 };
@@ -1645,7 +1710,10 @@ export const updateProduct = async (productId: string | number, data: Partial<Pr
     authInfo.role === 'supplier'
       ? {
           ...data,
+          owner_uid: authInfo.uid,
           supplierId: authInfo.uid,
+          supplier_id: authInfo.uid,
+          supplier: authInfo.uid,
           suppliers: Array.isArray(data.suppliers) && data.suppliers.length > 0
             ? data.suppliers.map(s => ({ ...s, id: authInfo.uid }))
             : data.suppliers
@@ -1655,19 +1723,22 @@ export const updateProduct = async (productId: string | number, data: Partial<Pr
   const payload = mapProductToD1Payload(sanitizedData);
   payload.product_id = pId;
   if (authInfo.role === 'supplier') {
+    payload.owner_uid = authInfo.uid;
     payload.supplier_id = authInfo.uid;
     payload.supplier = authInfo.uid;
   }
   payload.updated_at = new Date().toISOString();
 
+  let confirmedOwnerUid = authInfo.role === 'supplier' ? authInfo.uid : sanitizedData.owner_uid;
   try {
-    await requestProductsApi<{ success?: boolean; ok?: boolean; error?: string }>(
+    const putRes = await requestProductsApi<{ success?: boolean; ok?: boolean; error?: string; owner_uid?: string }>(
       `/products/${encodeURIComponent(pId)}`,
       {
         method: 'PUT',
         body: JSON.stringify(payload)
       }
     );
+    if (putRes?.owner_uid) confirmedOwnerUid = putRes.owner_uid;
   } catch (putErr: any) {
     // Only fallback to POST /products if PUT returned 404 specifically because a baseline product row is not yet in D1
     const isRouteMissing =
@@ -1675,10 +1746,11 @@ export const updateProduct = async (productId: string | number, data: Partial<Pr
       putErr?.code === 'PRODUCT_NOT_FOUND' ||
       String(putErr?.detail || '').includes('المسار غير موجود');
     if (putErr?.status === 404 && !isRouteMissing && authInfo.role === 'admin') {
-      await requestProductsApi<{ success?: boolean; ok?: boolean }>(`/products`, {
+      const postRes = await requestProductsApi<{ success?: boolean; ok?: boolean; owner_uid?: string }>(`/products`, {
         method: 'POST',
         body: JSON.stringify(payload)
       });
+      if (postRes?.owner_uid) confirmedOwnerUid = postRes.owner_uid;
     } else {
       throw putErr;
     }
@@ -1686,7 +1758,11 @@ export const updateProduct = async (productId: string | number, data: Partial<Pr
 
   // Persist locally and notify listeners ONLY after backend API confirms success
   unmarkProductAsDeleted(pId);
-  saveEditedProduct(pId, sanitizedData);
+  saveEditedProduct(pId, {
+    ...sanitizedData,
+    product_id: pId,
+    ...(confirmedOwnerUid ? { owner_uid: confirmedOwnerUid } : {})
+  });
   await notifyProductListeners();
 };
 

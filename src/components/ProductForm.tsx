@@ -4,7 +4,7 @@ import { translations } from '../translations';
 import { uploadProductImage } from '../services/uploadService';
 import { autoCompressImage, formatFileSize, MAX_FINAL_IMAGE_SIZE_BYTES } from '../utils/imageCompression';
 import { Product } from '../types';
-import { parseDimensionsString } from '../services/firestoreService';
+import { parseDimensionsString, getDeletedProductIds } from '../services/firestoreService';
 import { classifyInverterType, classifyInverterPhase, classifyInverter } from '../utils/inverterClassification';
 import { useAuth } from '../context/AuthContext';
 import { auth } from '../lib/firebase';
@@ -393,10 +393,19 @@ export const ProductForm: React.FC<{
   const isAr = lang === 'ar';
   const { user } = useAuth();
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const generateSafeDraftId = () => {
+    const deletedSet = getDeletedProductIds();
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const candidate = `PROD-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`.toUpperCase();
+      if (!deletedSet.has(candidate)) return candidate;
+    }
+    return `PROD-${Date.now()}-${Math.random().toString(36).substring(2, 10)}`.toUpperCase();
+  };
+
   const draftProductIdRef = useRef<string>(
     initialData?.id
-      ? String(initialData.id)
-      : `PROD-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`.toUpperCase()
+      ? String(initialData.product_id || initialData.id)
+      : generateSafeDraftId()
   );
   
   const [formData, setFormData] = useState(() => extractInitialFormData(initialData));
@@ -409,8 +418,8 @@ export const ProductForm: React.FC<{
     setUploadedMainImageUrl(null);
     setExistingAdditionalUrls(initialData?.additionalImages || []);
     draftProductIdRef.current = initialData?.id
-      ? String(initialData.id)
-      : `PROD-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`.toUpperCase();
+      ? String(initialData.product_id || initialData.id)
+      : generateSafeDraftId();
   }, [initialData]);
 
   const handleHpChange = (rawHp: string) => {

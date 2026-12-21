@@ -1942,35 +1942,60 @@ async function handleProducts(request: Request, env: Env, path: string, method: 
     }
 
     const url = new URL(request.url);
-    const limit = Math.min(1000, Math.max(1, parseInt(url.searchParams.get('limit') || '500', 10)));
-    const page = Math.max(1, parseInt(url.searchParams.get('page') || '1', 10));
-    const offset = (page - 1) * limit;
+    const rawLimit = parseInt(url.searchParams.get('limit') || '500', 10);
+    const limit = Math.min(1000, Math.max(1, Number.isFinite(rawLimit) ? rawLimit : 500));
+    const rawPage = parseInt(url.searchParams.get('page') || '1', 10);
+    const page = Math.max(1, Number.isFinite(rawPage) ? rawPage : 1);
+    const rawOffsetParam = url.searchParams.get('offset');
+    const parsedOffset = rawOffsetParam !== null ? parseInt(rawOffsetParam, 10) : NaN;
+    const offset = Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : (page - 1) * limit;
     const categoryParam = url.searchParams.get('category')?.trim();
     const searchParam = url.searchParams.get('search')?.trim();
 
-    let queryStr = 'SELECT * FROM products';
-    const params: any[] = [];
+    let whereClause = '';
+    const filterParams: any[] = [];
     const conditions: string[] = [];
 
     if (categoryParam && categoryParam !== 'all') {
       conditions.push('(product_category LIKE ? OR product_type LIKE ?)');
-      params.push(`%${categoryParam}%`, `%${categoryParam}%`);
+      filterParams.push(`%${categoryParam}%`, `%${categoryParam}%`);
     }
 
     if (searchParam) {
       conditions.push('(brand LIKE ? OR model LIKE ? OR notes LIKE ?)');
-      params.push(`%${searchParam}%`, `%${searchParam}%`, `%${searchParam}%`);
+      filterParams.push(`%${searchParam}%`, `%${searchParam}%`, `%${searchParam}%`);
     }
 
     if (conditions.length > 0) {
-      queryStr += ' WHERE ' + conditions.join(' AND ');
+      whereClause = ' WHERE ' + conditions.join(' AND ');
     }
 
-    queryStr += ' ORDER BY COALESCE(created_at, datetime("now")) DESC LIMIT ? OFFSET ?';
-    params.push(limit, offset);
+    const countRow: any = await env.DB.prepare(`SELECT COUNT(*) AS total FROM products${whereClause}`)
+      .bind(...filterParams)
+      .first();
+    const total = Number(countRow?.total ?? 0);
 
-    const { results } = await env.DB.prepare(queryStr).bind(...params).all();
-    return json({ success: true, ok: true, count: results.length, page, limit, products: results }, 200, request);
+    const queryStr = `SELECT * FROM products${whereClause} ORDER BY COALESCE(created_at, '') DESC, product_id DESC LIMIT ? OFFSET ?`;
+    const { results } = await env.DB.prepare(queryStr)
+      .bind(...filterParams, limit, offset)
+      .all();
+    const rows = Array.isArray(results) ? results : [];
+
+    return json(
+      {
+        success: true,
+        ok: true,
+        count: rows.length,
+        total,
+        page,
+        limit,
+        offset,
+        has_more: offset + rows.length < total,
+        products: rows,
+      },
+      200,
+      request
+    );
   }
 
   // 2. POST: Create Product (Admin or Verified Approved Supplier)
@@ -2311,12 +2336,16 @@ async function handleProducts(request: Request, env: Env, path: string, method: 
 
     await env.DB.prepare(query).bind(...bindParams).run();
 
+    const authoritativeOwnerUid = existingRow?.owner_uid || body.owner_uid || null;
+    const authoritativeSupplier = body.supplier || existingRow?.supplier || null;
+
     return successJson(
       {
         message: 'Product created successfully',
         product_id: body.product_id,
-        supplier_id: body.supplier,
-        owner_uid: body.owner_uid,
+        supplier: authoritativeSupplier,
+        supplier_id: authoritativeSupplier,
+        owner_uid: authoritativeOwnerUid,
       },
       201,
       request
@@ -2489,7 +2518,18 @@ async function handleProducts(request: Request, env: Env, path: string, method: 
       )
       .run();
 
-    return successJson({ message: 'Product updated successfully', product_id: productId }, 200, request);
+    const authoritativeSupplier = supplier || existing.supplier || null;
+    return successJson(
+      {
+        message: 'Product updated successfully',
+        product_id: existing.product_id || productId,
+        owner_uid: existing.owner_uid || null,
+        supplier: authoritativeSupplier,
+        supplier_id: authoritativeSupplier,
+      },
+      200,
+      request
+    );
   }
 
   // 4. DELETE: Delete Product

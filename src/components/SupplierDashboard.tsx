@@ -7,6 +7,7 @@ import { Product, Supplier, ViewType } from '../types';
 import { uploadSupplierProfileImage } from '../services/uploadService';
 import { updateSupplierProfileImage } from '../services/firestoreService';
 import { auth } from '../lib/firebase';
+import { isProductOwnedBySupplierUid, doesProductMatchSupplierFilter } from '../utils/productOwnership';
 
 interface SupplierDashboardProps {
   lang: 'ar' | 'en';
@@ -119,22 +120,12 @@ export const SupplierDashboard: React.FC<SupplierDashboardProps> = ({
 
   const myProducts = products.filter(p => {
     if (user?.type === 'supplier') {
-      const uid = String(user.uid || '').trim();
-      if (!uid) return false;
-      return (
-        String(p.supplierId || '').trim() === uid ||
-        String((p as any).supplier_id || '').trim() === uid ||
-        Boolean(p.suppliers?.some(s => String(s.id || '').trim() === uid))
-      );
+      return isProductOwnedBySupplierUid(p, user.uid);
     }
 
     if (user?.type === 'admin') {
       if (adminFilterId) {
-        return (
-          p.supplierId === adminFilterId || 
-          p.supplierId?.toString() === adminFilterId.toString() ||
-          p.suppliers?.some(s => s.id === adminFilterId || s.id?.toString() === adminFilterId.toString())
-        );
+        return doesProductMatchSupplierFilter(p, adminFilterId);
       }
 
       if (!adminSearch.trim()) return true;
