@@ -44,8 +44,8 @@ import {
   applySolarPanelPricingToProducts,
   EnergyExchangeRecord
 } from './services/energyExchangeService';
-import { InverterFilterCriteria } from './types/inverter';
-import { classifyInverter } from './utils/inverterClassification';
+import { InverterFilterCriteria, getInverterPowerRange } from './types/inverter';
+import { classifyInverter, getEffectiveInverterPowerKw, getEffectiveInverterPowerW } from './utils/inverterClassification';
 import { performSemanticSearch, SemanticSearchResult } from './services/geminiService';
 import { calculateRelevanceScore, hybridSort } from './utils/searchUtils';
 import { getSupplierDisplayName, getSupplierAvatarInitial } from './utils/supplierUtils';
@@ -563,8 +563,11 @@ export default function App() {
         if (inverterFilters.phase && inverterFilters.phase !== 'all' && inv.phase !== inverterFilters.phase) {
           return false;
         }
-        if (inverterFilters.powerRange && inverterFilters.powerRange !== 'all' && inv.power_range !== inverterFilters.powerRange) {
-          return false;
+        if (inverterFilters.powerRange && inverterFilters.powerRange !== 'all') {
+          const effectiveKw = getEffectiveInverterPowerKw(p);
+          if (effectiveKw === null || getInverterPowerRange(effectiveKw) !== inverterFilters.powerRange) {
+            return false;
+          }
         }
         if (inverterFilters.batterySupport !== undefined && inverterFilters.batterySupport !== 'all') {
           if (inv.battery_support !== inverterFilters.batterySupport) return false;
@@ -578,8 +581,13 @@ export default function App() {
 
     // Advanced Filters (Power, Price, Efficiency, Brand)
     items = items.filter(p => {
-      const matchesPower = (!advancedFilters.minPower || p.power >= parseInt(advancedFilters.minPower)) &&
-                           (!advancedFilters.maxPower || p.power <= parseInt(advancedFilters.maxPower));
+      const hasPowerFilter = Boolean(advancedFilters.minPower || advancedFilters.maxPower);
+      const effectivePowerVal = p.category === 'inverters' ? getEffectiveInverterPowerW(p) : (Number.isFinite(p.power) ? p.power : null);
+      const matchesPower = !hasPowerFilter || (
+        effectivePowerVal !== null &&
+        (!advancedFilters.minPower || effectivePowerVal >= parseInt(advancedFilters.minPower)) &&
+        (!advancedFilters.maxPower || effectivePowerVal <= parseInt(advancedFilters.maxPower))
+      );
       const matchesPrice = (!advancedFilters.minPrice || p.price >= parseInt(advancedFilters.minPrice)) &&
                            (!advancedFilters.maxPrice || p.price <= parseInt(advancedFilters.maxPrice));
       const matchesEfficiency = (!advancedFilters.minEfficiency || p.efficiency >= parseFloat(advancedFilters.minEfficiency));
@@ -610,7 +618,11 @@ export default function App() {
       }
 
       // 3. User Selected Sort
-      if (activeFilters.sort === 'power') return b.power - a.power;
+      if (activeFilters.sort === 'power') {
+        const powerA = a.category === 'inverters' ? (getEffectiveInverterPowerW(a) ?? -1) : (Number.isFinite(a.power) ? a.power : -1);
+        const powerB = b.category === 'inverters' ? (getEffectiveInverterPowerW(b) ?? -1) : (Number.isFinite(b.power) ? b.power : -1);
+        return powerB - powerA;
+      }
       if (activeFilters.sort === 'price') return a.price - b.price;
       if (activeFilters.sort === 'efficiency') return b.efficiency - a.efficiency;
       

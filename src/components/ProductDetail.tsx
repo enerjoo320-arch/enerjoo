@@ -11,6 +11,13 @@ import { getSupplierWhatsAppUrl, SUPPLIER_CONTACT_PHONE_DISPLAY } from '../const
 import { formatDateOnly } from '../utils/dateUtils';
 import { getSupplierDisplayName, getSupplierAvatarInitial, isRawUidOrId } from '../utils/supplierUtils';
 import { classifyInverter } from '../utils/inverterClassification';
+import {
+  resolveInverterType,
+  resolveInverterPhase,
+  buildInverterDetailSpecs,
+  extractInitialInverterState,
+  formatCalculatedKw,
+} from '../utils/inverterFormConfig';
 import { formatCleanNumber } from '../utils/dimensionUtils';
 import { applyProductSeo } from '../utils/seo';
 import { isProductOwnedBySupplierUid } from '../utils/productOwnership';
@@ -934,11 +941,25 @@ export const ProductDetail: React.FC<ProductDetailProps> = ({
         {/* Inverter Classification Card (Redesigned: Compact, Clean & Elegant) */}
         {product.category === 'inverters' && (() => {
           const inv = classifyInverter(product);
-          const typeBadgeStyle = 
-            inv.type === 'On-Grid' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' :
-            inv.type === 'Hybrid' ? 'bg-indigo-50 text-indigo-700 border-indigo-200' :
-            inv.type === 'Off-Grid' ? 'bg-amber-50 text-amber-700 border-amber-200' :
+          const resolvedType = resolveInverterType(product);
+          const resolvedPhase = resolveInverterPhase(product);
+          const invS = extractInitialInverterState(product);
+          const calcPumpKw = resolvedType === 'Pump Inverter' ? formatCalculatedKw(invS.hp) : '';
+          const badgeLabel =
+            resolvedType === 'Pump Inverter' && invS.hp
+              ? `${invS.hp} HP${calcPumpKw ? ` (≈ ${calcPumpKw} kW)` : ''}`
+              : invS.powerKw
+              ? `${invS.powerKw} kW`
+              : inv.rated_power_kw > 0
+              ? inv.power_range
+              : (isAr ? 'القدرة غير محددة' : 'Power N/A');
+          const typeBadgeStyle =
+            resolvedType === 'On-Grid' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' :
+            resolvedType === 'Hybrid' ? 'bg-indigo-50 text-indigo-700 border-indigo-200' :
+            resolvedType === 'Off-Grid' ? 'bg-amber-50 text-amber-700 border-amber-200' :
             'bg-cyan-50 text-cyan-700 border-cyan-200';
+          const supportsBattery =
+            resolvedType === 'Hybrid' || resolvedType === 'Off-Grid' || inv.battery_support;
 
           return (
             <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200/90 shadow-2xs w-full max-w-full box-border">
@@ -959,13 +980,13 @@ export const ProductDetail: React.FC<ProductDetailProps> = ({
 
                 <div className="flex flex-wrap items-center gap-1.5 self-start sm:self-auto">
                   <span className={`px-2.5 py-0.5 rounded-full text-[10px] sm:text-[11px] font-black border shadow-2xs ${typeBadgeStyle}`}>
-                    {inv.type}
+                    {resolvedType}
                   </span>
                   <span className="bg-slate-50 text-slate-700 border border-slate-200/90 px-2.5 py-0.5 rounded-full text-[10px] sm:text-[11px] font-bold">
-                    {inv.phase === 'Three Phase' ? (isAr ? '3 فاز (ثلاثي الطور)' : '3-Phase') : (isAr ? '1 فاز (أحادي الطور)' : 'Single Phase')}
+                    {resolvedPhase === 'Three Phase' ? (isAr ? '3 فاز (ثلاثي الطور)' : '3-Phase') : (isAr ? '1 فاز (أحادي الطور)' : 'Single Phase')}
                   </span>
                   <span className="bg-blue-50/70 text-solar-blue border border-blue-200/70 px-2 py-0.5 rounded-full text-[10px] sm:text-[11px] font-bold">
-                    {inv.power_range}
+                    {badgeLabel}
                   </span>
                 </div>
               </div>
@@ -980,7 +1001,7 @@ export const ProductDetail: React.FC<ProductDetailProps> = ({
                     {app}
                   </span>
                 ))}
-                {inv.battery_support ? (
+                {supportsBattery ? (
                   <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-700">
                     <Battery size={11} />
                     <span>{isAr ? 'يدعم بطاريات التخزين' : 'Battery Supported'}</span>
@@ -1001,88 +1022,49 @@ export const ProductDetail: React.FC<ProductDetailProps> = ({
           const isInverter = product.category === 'inverters';
           const inv = isInverter ? classifyInverter(product) : null;
           const specsObj = product.specs || {};
+          const dynamicInverterItems = isInverter ? buildInverterDetailSpecs(product, lang) : [];
 
-          // For inverters: curated primary specifications (8-item compact grid)
-          const primaryInverterSpecs = inv ? [
-            {
-              key: 'power',
-              icon: <Power size={13} className="text-solar-blue" />,
-              label: isAr ? 'القدرة الاسمية' : 'Rated Power',
-              value: `${inv.rated_power_kw} kW`
-            },
-            {
-              key: 'efficiency',
-              icon: <Zap size={13} className="text-amber-500" />,
-              label: isAr ? 'الكفاءة القصوى' : 'Max Efficiency',
-              value: typeof inv.efficiency_percent === 'number' ? `${inv.efficiency_percent}%` : (product.efficiency ? `${product.efficiency}%` : (isAr ? 'غير محدد' : 'Unknown'))
-            },
-            {
-              key: 'mppt_count',
-              icon: <Cpu size={13} className="text-solar-blue" />,
-              label: isAr ? 'متتبعات MPPT' : 'MPPT Trackers',
-              value: inv.mppt_count !== 'Unknown' && inv.mppt_count ? `${inv.mppt_count} MPPT` : (isAr ? 'غير محدد' : 'Unknown')
-            },
-            {
-              key: 'voltage_range',
-              icon: <Activity size={13} className="text-purple-600" />,
-              label: isAr ? 'نطاق جهد MPPT' : 'MPPT Voltage',
-              value: inv.mppt_voltage_range_v !== 'Unknown' && inv.mppt_voltage_range_v ? `${inv.mppt_voltage_range_v}` : (isAr ? 'غير محدد' : 'Unknown')
-            },
-            {
-              key: 'phase',
-              icon: <Layers size={13} className="text-solar-blue" />,
-              label: isAr ? 'الطور الكهربائي' : 'Electrical Phase',
-              value: inv.phase === 'Three Phase' ? (isAr ? '3 فاز (ثلاثي الطور)' : '3-Phase') : (isAr ? '1 فاز (أحادي الطور)' : 'Single Phase')
-            },
-            {
-              key: 'grid_type',
-              icon: <Grid size={13} className="text-emerald-600" />,
-              label: isAr ? 'نوع النظام' : 'Grid Connection',
-              value: inv.type
-            },
-            {
-              key: 'warranty',
-              icon: <Shield size={13} className="text-emerald-600" />,
-              label: isAr ? 'الضمان المعتمد' : 'Warranty',
-              value: product.warranty ? `${product.warranty} ${t.years}` : (inv.warranty_years && inv.warranty_years !== 'Unknown' ? `${inv.warranty_years} ${t.years}` : (isAr ? 'معتمد' : 'Standard'))
-            },
-            {
-              key: 'max_pv_voltage',
-              icon: <Zap size={13} className="text-solar-blue" />,
-              label: isAr ? 'أقصى جهد دخل DC' : 'Max PV Voltage',
-              value: inv.max_pv_voltage_v && inv.max_pv_voltage_v !== 'Unknown' ? `${inv.max_pv_voltage_v} V` : (isAr ? 'غير محدد' : 'Unknown')
+          const invState = isInverter ? extractInitialInverterState(product) : null;
+          const iconForKey = (k: string) => {
+            if (k === 'inverter_type' || k === 'mppt_count') return <Cpu size={13} className="text-solar-blue" />;
+            if (k === 'phase') return <Layers size={13} className="text-solar-blue" />;
+            if (k === 'power_hp' || k === 'power_kw' || k === 'power_kw_legacy' || k === 'backup_kw' || k === 'surge') {
+              return <Power size={13} className="text-solar-blue" />;
             }
-          ] : [];
+            if (k === 'bat_v' || k === 'bat_type' || k === 'bat_range' || k === 'bat_chg' || k === 'bat_dis' || k === 'bat_free') {
+              return <Battery size={13} className="text-emerald-600" />;
+            }
+            if (k === 'warranty' || k === 'ip_rating' || k === 'dry_run_protection') {
+              return <Shield size={13} className="text-emerald-600" />;
+            }
+            if (k === 'mppt_range' || k === 'transfer_ms') return <Activity size={13} className="text-purple-600" />;
+            return <Zap size={13} className="text-amber-500" />;
+          };
 
-          // Advanced specifications organized in expandable categories
-          const advancedElectrical = inv ? [
-            inv.max_pv_power_kwp && inv.max_pv_power_kwp !== 'Unknown' ? { label: isAr ? 'أقصى قدرة ألواح PV' : 'Max PV Array Power', value: `${inv.max_pv_power_kwp} kWp` } : null,
-            inv.max_ac_power_kw && inv.max_ac_power_kw !== 'Unknown' ? { label: isAr ? 'أقصى قدرة AC' : 'Max AC Power', value: `${inv.max_ac_power_kw} kVA / kW` } : null,
-            inv.max_pv_current_a && inv.max_pv_current_a !== 'Unknown' ? { label: isAr ? 'أقصى تيار دخل DC' : 'Max PV Input Current', value: `${inv.max_pv_current_a} A` } : null,
-            inv.max_ac_output_current_a && inv.max_ac_output_current_a !== 'Unknown' ? { label: isAr ? 'أقصى تيار خرج AC' : 'Max AC Output Current', value: `${inv.max_ac_output_current_a} A` } : (specsObj.current ? { label: isAr ? 'أقصى تيار خرج AC' : 'Max AC Output Current', value: `${specsObj.current} A` } : null),
-            inv.ac_voltage_v && inv.ac_voltage_v !== 'Unknown' ? { label: isAr ? 'جهد الخرج AC الاسمي' : 'Nominal AC Voltage', value: `${inv.ac_voltage_v}` } : (specsObj.acVoltageV ? { label: isAr ? 'جهد الخرج AC' : 'AC Voltage', value: `${specsObj.acVoltageV}` } : null),
-            inv.frequency_hz && inv.frequency_hz !== 'Unknown' ? { label: isAr ? 'تردد الشبكة' : 'Grid Frequency', value: `${inv.frequency_hz}` } : (specsObj.frequencyHz ? { label: isAr ? 'تردد الشبكة' : 'Grid Frequency', value: `${specsObj.frequencyHz} Hz` } : null),
-            specsObj.waveform ? { label: isAr ? 'شكل الموجة' : 'Waveform', value: String(specsObj.waveform) } : null,
-          ].filter(Boolean) as Array<{ label: string; value: string }> : [];
+          const primaryInverterSpecs = dynamicInverterItems.slice(0, 8).map((item) => ({
+            key: item.key,
+            icon: iconForKey(item.key),
+            label: item.label,
+            value: item.value,
+          }));
 
-          const advancedBattery = (inv && inv.battery_support) ? [
-            inv.battery_voltage_v && inv.battery_voltage_v !== 'Unknown' ? { label: isAr ? 'جهد البطارية الاسمي' : 'Nominal Battery Voltage', value: `${inv.battery_voltage_v}` } : null,
-            inv.battery_type && inv.battery_type !== 'Unknown' ? { label: isAr ? 'نوع البطاريات المدعومة' : 'Compatible Battery Type', value: `${inv.battery_type}` } : null,
-            inv.battery_voltage_range && inv.battery_voltage_range !== 'Unknown' ? { label: isAr ? 'فئة جهد البطارية' : 'Battery Voltage Class', value: isAr ? (inv.battery_voltage_range === 'High Voltage' ? 'جهد عالي (HV)' : 'جهد منخفض (LV)') : inv.battery_voltage_range } : null,
-            inv.max_charging_current_a && inv.max_charging_current_a !== 'Unknown' ? { label: isAr ? 'أقصى تيار شحن' : 'Max Charging Current', value: `${inv.max_charging_current_a} A` } : null,
-            inv.max_discharging_current_a && inv.max_discharging_current_a !== 'Unknown' ? { label: isAr ? 'أقصى تيار تفريغ' : 'Max Discharging Current', value: `${inv.max_discharging_current_a} A` } : null,
-          ].filter(Boolean) as Array<{ label: string; value: string }> : [];
+          const remainingInverterSpecs = dynamicInverterItems.slice(8).map((item) => ({
+            label: item.label,
+            value: item.value,
+          }));
 
-          const advancedMechanical = inv ? [
-            specsObj.ipRating ? { label: isAr ? 'درجة الحماية' : 'Ingress Protection', value: String(specsObj.ipRating) } : null,
+          const advancedMechanical = isInverter ? [
             specsObj.dimensionsMm ? { label: isAr ? 'الأبعاد' : 'Dimensions', value: String(specsObj.dimensionsMm) } : (product.length && product.width ? { label: isAr ? 'الأبعاد' : 'Dimensions', value: `${product.length} × ${product.width}${product.thickness ? ` × ${product.thickness}` : ''} ${product.dimensionUnit || 'mm'}` } : null),
             specsObj.weightKg || specsObj.weight ? { label: isAr ? 'الوزن الصافي' : 'Net Weight', value: `${specsObj.weightKg || specsObj.weight} kg` } : null,
-            specsObj.surgePowerW ? { label: isAr ? 'قدرة التحمل اللحظية' : 'Surge Power', value: `${specsObj.surgePowerW} W` } : null,
-            inv.motor_power_range && inv.motor_power_range !== 'Unknown' ? { label: isAr ? 'قدرة محرك الطلمبة' : 'Pump Motor Power', value: `${inv.motor_power_range}` } : null,
-            inv.motor_voltage_v && inv.motor_voltage_v !== 'Unknown' ? { label: isAr ? 'جهد محرك الطلمبة' : 'Pump Motor Voltage', value: `${inv.motor_voltage_v}` } : null,
           ].filter(Boolean) as Array<{ label: string; value: string }> : [];
 
-          const totalAdvancedSpecs = advancedElectrical.length + advancedBattery.length + advancedMechanical.length;
+          const advancedElectrical = remainingInverterSpecs;
+          const advancedBattery: Array<{ label: string; value: string }> = [];
+          const totalAdvancedSpecs = advancedElectrical.length + advancedMechanical.length;
+
+          // Keep unused vars referenced cleanly for Pump HP badge if needed elsewhere
+          void inv;
+          void invState;
 
           // For non-inverter products: use detailedSpecs with primary vs advanced breakdown
           const nonInverterPrimary = !isInverter ? detailedSpecs.slice(0, 8) : [];

@@ -690,7 +690,7 @@ function normalizeD1Brand(rawBrand?: string | null, model?: string | null): stri
   return b || 'Enerjoo';
 }
 
-function mapD1ProductToProduct(d1Item: any): Product {
+export function mapD1ProductToProduct(d1Item: any): Product {
   const id = getCanonicalProductId(d1Item);
   const baseMatch = productsData.find(b => String(b.id) === String(id));
   const localEdited = getEditedProducts()[String(id)];
@@ -750,6 +750,21 @@ function mapD1ProductToProduct(d1Item: any): Product {
     nameAr = name;
   }
 
+  // Parse optional specs_json column (inverter dynamic specs; NULL on legacy rows)
+  let parsedSpecsJson: Record<string, any> | null = null;
+  if (typeof d1Item.specs_json === 'string' && d1Item.specs_json.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(d1Item.specs_json);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        parsedSpecsJson = parsed;
+      }
+    } catch {
+      parsedSpecsJson = null;
+    }
+  } else if (d1Item.specs_json && typeof d1Item.specs_json === 'object' && !Array.isArray(d1Item.specs_json)) {
+    parsedSpecsJson = d1Item.specs_json;
+  }
+
   // Parse raw specs if stored as string or object
   let parsedSpecs: Record<string, any> = {};
   if (typeof d1Item.specs === 'string') {
@@ -762,7 +777,7 @@ function mapD1ProductToProduct(d1Item: any): Product {
     parsedSpecs = d1Item.specs;
   }
 
-  // Base technical specs from Cloudflare D1 columns + parsedSpecs
+  // Base technical specs from Cloudflare D1 columns + parsedSpecsJson + parsedSpecs
   const specs: Record<string, any> = {
     productType: d1Item.product_type || parsedSpecs.productType || parsedSpecs.type || '',
     technology: d1Item.technology || parsedSpecs.technology || '',
@@ -774,15 +789,22 @@ function mapD1ProductToProduct(d1Item: any): Product {
     acVoltageV: d1Item.ac_voltage_v || parsedSpecs.acVoltageV || '',
     frequencyHz: d1Item.frequency_hz ?? parsedSpecs.frequencyHz,
     peakEfficiency: d1Item.peak_efficiency_percent ?? parsedSpecs.peakEfficiency,
+    batteryVoltageV: d1Item.battery_voltage_v ?? parsedSpecs.batteryVoltageV,
     nominalVoltage: d1Item.nominal_voltage_v || parsedSpecs.nominalVoltage || '',
     capacityAh: d1Item.capacity_ah ?? parsedSpecs.capacityAh,
     nominalEnergyWh: d1Item.nominal_energy_wh ?? parsedSpecs.nominalEnergyWh,
+    maxOutputPowerKw: d1Item.max_output_power_kw ?? parsedSpecs.maxOutputPowerKw,
+    maxContinuousChargeCurrentA: d1Item.max_continuous_charge_current_a ?? parsedSpecs.maxContinuousChargeCurrentA,
     maxContinuousDischargeCurrentA: d1Item.max_continuous_discharge_current_a ?? parsedSpecs.maxContinuousDischargeCurrentA,
+    maxSolarChargerCurrentA: d1Item.max_solar_charger_current_a ?? parsedSpecs.maxSolarChargerCurrentA,
+    maxAcChargerCurrentA: d1Item.max_ac_charger_current_a ?? parsedSpecs.maxAcChargerCurrentA,
+    maxPvInputCurrentA: d1Item.max_pv_input_current_a ?? parsedSpecs.maxPvInputCurrentA,
+    transferTimeMs: d1Item.transfer_time_ms ?? parsedSpecs.transferTimeMs,
     cycleLife: d1Item.cycle_life ?? parsedSpecs.cycleLife,
     maxPvOpenCircuitVoltageV: d1Item.max_pv_open_circuit_voltage_v ?? parsedSpecs.maxPvOpenCircuitVoltageV,
     maxPvVoltage: d1Item.max_pv_open_circuit_voltage_v ?? parsedSpecs.maxPvVoltage ?? parsedSpecs.maxPvOpenCircuitVoltageV,
-    mpptCount: d1Item.mppt_count ?? parsedSpecs.mpptCount ?? parsedSpecs.numberOfMppt,
-    numberOfMppt: d1Item.mppt_count ?? parsedSpecs.numberOfMppt ?? parsedSpecs.mpptCount,
+    mpptCount: parsedSpecsJson?.mppt_count ?? d1Item.mppt_count ?? parsedSpecs.mpptCount ?? parsedSpecs.numberOfMppt,
+    numberOfMppt: parsedSpecsJson?.mppt_count ?? d1Item.mppt_count ?? parsedSpecs.numberOfMppt ?? parsedSpecs.mpptCount,
     maxPvArrayPowerW: d1Item.max_pv_array_power_w ?? parsedSpecs.maxPvArrayPowerW,
     pvMpptVoltageRangeV: d1Item.pv_mppt_voltage_range_v || parsedSpecs.pvMpptVoltageRangeV || parsedSpecs.mppt || '',
     mppt: d1Item.pv_mppt_voltage_range_v || parsedSpecs.mppt || parsedSpecs.pvMpptVoltageRangeV || '',
@@ -800,6 +822,10 @@ function mapD1ProductToProduct(d1Item: any): Product {
     notes: d1Item.notes || parsedSpecs.notes || parsedSpecs.description || '',
     description: d1Item.notes || parsedSpecs.description || parsedSpecs.notes || '',
     type: d1Item.product_type || parsedSpecs.type || parsedSpecs.productType || d1Item.technology || parsedSpecs.technology || '',
+    ...(parsedSpecsJson?.phase ? { phase: parsedSpecsJson.phase } : {}),
+    ...(parsedSpecsJson?.power_input_unit === 'HP' && parsedSpecsJson.power_input_value !== undefined
+      ? { hp: parsedSpecsJson.power_input_value, powerInputValue: parsedSpecsJson.power_input_value, powerInputUnit: 'HP' }
+      : {}),
     ...parsedSpecs,
   };
 
@@ -975,8 +1001,28 @@ function mapD1ProductToProduct(d1Item: any): Product {
     specs,
     suppliers,
     max_pv_open_circuit_voltage_v: d1Item.max_pv_open_circuit_voltage_v !== undefined && d1Item.max_pv_open_circuit_voltage_v !== null && d1Item.max_pv_open_circuit_voltage_v !== '' ? Number(d1Item.max_pv_open_circuit_voltage_v) : undefined,
-    mppt_count: d1Item.mppt_count !== undefined && d1Item.mppt_count !== null && d1Item.mppt_count !== '' ? Number(d1Item.mppt_count) : undefined
-  };
+    mppt_count: (parsedSpecsJson?.mppt_count ?? d1Item.mppt_count) !== undefined && (parsedSpecsJson?.mppt_count ?? d1Item.mppt_count) !== null && (parsedSpecsJson?.mppt_count ?? d1Item.mppt_count) !== '' ? Number(parsedSpecsJson?.mppt_count ?? d1Item.mppt_count) : undefined,
+    ...(parsedSpecsJson ? { specs_json: parsedSpecsJson } : {}),
+    // Preserve raw D1 inverter columns for accurate editing & detail rendering
+    ...(d1Item.product_type !== undefined ? { product_type: d1Item.product_type } : {}),
+    ...(d1Item.rated_power_kw !== undefined && d1Item.rated_power_kw !== null ? { rated_power_kw: Number(d1Item.rated_power_kw) } : {}),
+    ...(d1Item.power_w !== undefined && d1Item.power_w !== null ? { power_w: Number(d1Item.power_w) } : {}),
+    ...(d1Item.pv_mppt_voltage_range_v !== undefined && d1Item.pv_mppt_voltage_range_v !== null ? { pv_mppt_voltage_range_v: d1Item.pv_mppt_voltage_range_v } : {}),
+    ...(d1Item.max_pv_array_power_w !== undefined && d1Item.max_pv_array_power_w !== null ? { max_pv_array_power_w: Number(d1Item.max_pv_array_power_w) } : {}),
+    ...(d1Item.max_pv_input_current_a !== undefined && d1Item.max_pv_input_current_a !== null ? { max_pv_input_current_a: Number(d1Item.max_pv_input_current_a) } : {}),
+    ...(d1Item.peak_efficiency_percent !== undefined && d1Item.peak_efficiency_percent !== null ? { peak_efficiency_percent: Number(d1Item.peak_efficiency_percent) } : {}),
+    ...(d1Item.efficiency_percent !== undefined && d1Item.efficiency_percent !== null ? { efficiency_percent: Number(d1Item.efficiency_percent) } : {}),
+    ...(d1Item.battery_voltage_v !== undefined && d1Item.battery_voltage_v !== null ? { battery_voltage_v: Number(d1Item.battery_voltage_v) } : {}),
+    ...(d1Item.nominal_voltage_v !== undefined && d1Item.nominal_voltage_v !== null ? { nominal_voltage_v: Number(d1Item.nominal_voltage_v) } : {}),
+    ...(d1Item.max_solar_charger_current_a !== undefined && d1Item.max_solar_charger_current_a !== null ? { max_solar_charger_current_a: Number(d1Item.max_solar_charger_current_a) } : {}),
+    ...(d1Item.max_ac_charger_current_a !== undefined && d1Item.max_ac_charger_current_a !== null ? { max_ac_charger_current_a: Number(d1Item.max_ac_charger_current_a) } : {}),
+    ...(d1Item.surge_power_w !== undefined && d1Item.surge_power_w !== null ? { surge_power_w: Number(d1Item.surge_power_w) } : {}),
+    ...(d1Item.max_continuous_charge_current_a !== undefined && d1Item.max_continuous_charge_current_a !== null ? { max_continuous_charge_current_a: Number(d1Item.max_continuous_charge_current_a) } : {}),
+    ...(d1Item.max_continuous_discharge_current_a !== undefined && d1Item.max_continuous_discharge_current_a !== null ? { max_continuous_discharge_current_a: Number(d1Item.max_continuous_discharge_current_a) } : {}),
+    ...(d1Item.max_output_power_kw !== undefined && d1Item.max_output_power_kw !== null ? { max_output_power_kw: Number(d1Item.max_output_power_kw) } : {}),
+    ...(d1Item.transfer_time_ms !== undefined && d1Item.transfer_time_ms !== null ? { transfer_time_ms: Number(d1Item.transfer_time_ms) } : {}),
+    ...(d1Item.ac_voltage_v !== undefined && d1Item.ac_voltage_v !== null ? { ac_voltage_v: d1Item.ac_voltage_v } : {}),
+  } as Product;
 }
 
 function resolveStrictNumeric(
@@ -1108,23 +1154,45 @@ export function mapProductToD1Payload(product: Partial<Product> & { product_id?:
   const effectiveCategory = product.category || mapD1CategoryToCategory((product as any).product_category);
 
   if (effectiveCategory === 'inverters') {
+    const rawSpecsJson = (product as any).specs_json;
+    const parsedIncomingSpecsJson =
+      typeof rawSpecsJson === 'string' && rawSpecsJson.trim().startsWith('{')
+        ? (() => {
+            try {
+              return JSON.parse(rawSpecsJson);
+            } catch {
+              return null;
+            }
+          })()
+        : rawSpecsJson && typeof rawSpecsJson === 'object' && !Array.isArray(rawSpecsJson)
+        ? rawSpecsJson
+        : null;
+    const isPumpHp =
+      (parsedIncomingSpecsJson && parsedIncomingSpecsJson.power_input_unit === 'HP') ||
+      String(prodType || '').trim() === 'Pump Inverter';
+
     // Inverter AC voltage is a text descriptor (e.g. "220/230" or "380/400")
-    const rawAcVolt = product.specs?.acVoltageV ?? product.specs?.voltage ?? (product as any).ac_voltage_v;
+    const rawAcVolt = product.specs?.acVoltageV ?? product.specs?.pumpOutputVoltageV ?? (product as any).ac_voltage_v;
     if (rawAcVolt !== undefined && rawAcVolt !== null && String(rawAcVolt).trim() !== '') {
       payload.ac_voltage_v = String(rawAcVolt).trim();
     }
     payload.vmp_v = null;
-    payload.nominal_voltage_v = null;
     payload.imp_a = null;
 
-    const rawKw = product.specs?.ratedPowerKw ?? product.specs?.powerKw ?? (product as any).rated_power_kw;
-    if (rawKw !== undefined) {
-      const kwVal = resolveStrictNumeric(rawKw, 'rated_power_kw', false);
-      payload.rated_power_kw = kwVal !== null && kwVal > 0 ? kwVal : null;
-      if (payload.rated_power_kw !== null && !payload.power_w) {
-        payload.power_w = Math.round(payload.rated_power_kw * 1000);
-        payload.power = payload.power_w;
+    // For Pump Inverter with HP input, NEVER compute or overwrite rated_power_kw / power_w from HP * 0.746
+    if (!isPumpHp) {
+      const rawKw = product.specs?.ratedPowerKw ?? product.specs?.powerKw ?? (product as any).rated_power_kw;
+      if (rawKw !== undefined) {
+        const kwVal = resolveStrictNumeric(rawKw, 'rated_power_kw', false);
+        payload.rated_power_kw = kwVal !== null && kwVal > 0 ? kwVal : null;
+        if (payload.rated_power_kw !== null && !payload.power_w) {
+          payload.power_w = Math.round(payload.rated_power_kw * 1000);
+          payload.power = payload.power_w;
+        }
       }
+    } else if (!payload.power_w) {
+      delete payload.power_w;
+      delete payload.power;
     }
 
     const rawMaxPv = product.specs?.maxPvVoltage ?? product.specs?.maxPvOpenCircuitVoltageV ?? (product as any).max_pv_open_circuit_voltage_v;
@@ -1142,6 +1210,38 @@ export function mapProductToD1Payload(product: Partial<Product> & { product_id?:
     const rawMpptRange = product.specs?.pvMpptVoltageRangeV ?? product.specs?.mppt ?? (product as any).pv_mppt_voltage_range_v;
     if (rawMpptRange !== undefined && rawMpptRange !== null && String(rawMpptRange).trim() !== '') {
       payload.pv_mppt_voltage_range_v = String(rawMpptRange).trim();
+    }
+
+    // Forward all existing inverter D1 columns strictly when defined (never wipe omitted fields)
+    const passthroughNumericColumns: Array<[string, unknown]> = [
+      ['max_pv_array_power_w', (product as any).max_pv_array_power_w ?? product.specs?.maxPvArrayPowerW],
+      ['max_pv_input_current_a', (product as any).max_pv_input_current_a ?? product.specs?.maxPvInputCurrentA],
+      ['peak_efficiency_percent', (product as any).peak_efficiency_percent ?? product.specs?.peakEfficiency],
+      ['battery_voltage_v', (product as any).battery_voltage_v ?? product.specs?.batteryVoltageV],
+      ['nominal_voltage_v', (product as any).nominal_voltage_v ?? product.specs?.nominalVoltage],
+      ['max_solar_charger_current_a', (product as any).max_solar_charger_current_a ?? product.specs?.maxSolarChargerCurrentA],
+      ['max_ac_charger_current_a', (product as any).max_ac_charger_current_a ?? product.specs?.maxAcChargerCurrentA],
+      ['surge_power_w', (product as any).surge_power_w ?? product.specs?.surgePowerW],
+      ['max_continuous_charge_current_a', (product as any).max_continuous_charge_current_a ?? product.specs?.maxContinuousChargeCurrentA],
+      ['max_continuous_discharge_current_a', (product as any).max_continuous_discharge_current_a ?? product.specs?.maxContinuousDischargeCurrentA],
+      ['max_output_power_kw', (product as any).max_output_power_kw ?? product.specs?.maxOutputPowerKw],
+      ['transfer_time_ms', (product as any).transfer_time_ms ?? product.specs?.transferTimeMs],
+    ];
+    for (const [col, rawVal] of passthroughNumericColumns) {
+      if (rawVal !== undefined && rawVal !== null && rawVal !== '') {
+        const parsed = resolveStrictNumeric(rawVal, col, false);
+        if (parsed !== null) payload[col] = parsed;
+      }
+    }
+
+    // Forward specs_json as JSON string when supplied
+    if (parsedIncomingSpecsJson) {
+      payload.specs_json = JSON.stringify(parsedIncomingSpecsJson);
+    } else if (typeof rawSpecsJson === 'string' && rawSpecsJson.trim()) {
+      payload.specs_json = rawSpecsJson.trim();
+    }
+    if ((product as any).replace_specs_json === true) {
+      payload.replace_specs_json = true;
     }
   } else if (effectiveCategory === 'batteries') {
     const rawNomVolt =

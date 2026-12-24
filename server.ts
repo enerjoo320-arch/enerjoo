@@ -1741,7 +1741,7 @@ ${urls.join("\n")}
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
     const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
     const URL_KEYS = new Set(["image_url", "image", "datasheet_url", "datasheetUrl"]);
-    const JSON_STRUCT_KEYS = new Set(["specs", "suppliers", "additionalImages"]);
+    const JSON_STRUCT_KEYS = new Set(["specs", "specs_json", "suppliers", "additionalImages"]);
     const clean: Record<string, any> = {};
 
     for (const [key, val] of Object.entries(raw)) {
@@ -2395,6 +2395,9 @@ ${urls.join("\n")}
         specs: typeof newProduct.specs === "object" && newProduct.specs !== null
           ? JSON.stringify(newProduct.specs)
           : newProduct.specs,
+        specs_json: typeof newProduct.specs_json === "object" && newProduct.specs_json !== null
+          ? JSON.stringify(newProduct.specs_json)
+          : newProduct.specs_json,
         suppliers: Array.isArray(newProduct.suppliers)
           ? JSON.stringify(newProduct.suppliers)
           : newProduct.suppliers
@@ -2645,6 +2648,9 @@ ${urls.join("\n")}
         specs: typeof safeBody.specs === "object" && safeBody.specs !== null
           ? JSON.stringify(safeBody.specs)
           : safeBody.specs,
+        specs_json: typeof safeBody.specs_json === "object" && safeBody.specs_json !== null
+          ? JSON.stringify(safeBody.specs_json)
+          : safeBody.specs_json,
         suppliers: Array.isArray(safeBody.suppliers)
           ? JSON.stringify(safeBody.suppliers)
           : safeBody.suppliers

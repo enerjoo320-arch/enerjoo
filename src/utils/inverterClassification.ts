@@ -20,22 +20,90 @@ function cleanText(str?: any): string {
   return str.trim().toLowerCase();
 }
 
+function readSpecsJson(raw: unknown): Record<string, any> {
+  if (!raw) return {};
+  if (typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, any>;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+export const HP_TO_KW_FACTOR = 0.746;
+
+function toPositiveFiniteNumber(val: unknown): number | null {
+  if (val === null || val === undefined || val === '' || typeof val === 'boolean') return null;
+  const num = typeof val === 'number' ? val : parseFloat(String(val).trim());
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return num;
+}
+
+/**
+ * Extracts explicit horsepower (HP) for a Pump Inverter as a strictly positive finite number, or null.
+ * Never fabricates HP from kW.
+ */
+export function getPumpInverterHp(product: any): number | null {
+  if (!product || typeof product !== 'object') return null;
+  const specsJson = readSpecsJson(product.specs_json);
+  if (specsJson.power_input_unit === 'HP') {
+    const fromSpecsJson = toPositiveFiniteNumber(specsJson.power_input_value);
+    if (fromSpecsJson !== null) return fromSpecsJson;
+  }
+  const candidates = [
+    product.hp,
+    product.specs?.hp,
+    product.specs?.horsepower,
+    product.specs?.horsePower,
+    product.specs?.pumpHorsepower,
+    product.pump_horsepower_hp,
+  ];
+  for (const c of candidates) {
+    const parsed = toPositiveFiniteNumber(c);
+    if (parsed !== null) return parsed;
+  }
+  return null;
+}
+
 /**
  * Determines the strictly allowed InverterType:
  * 'On-Grid' | 'Hybrid' | 'Off-Grid' | 'Pump Inverter'
  * (No Microinverters).
  */
 export function classifyInverterType(product: any): InverterType {
+  const specsJson = readSpecsJson(product?.specs_json);
+  const explicitCandidates = [
+    product?.product_type,
+    specsJson.inverter_type,
+    product?.specs?.inverterType,
+    product?.specs?.inverter_type,
+    product?.specs?.productType,
+    product?.specs?.type,
+    product?.type,
+  ];
+  for (const candidate of explicitCandidates) {
+    if (typeof candidate === 'string') {
+      const clean = candidate.trim();
+      if (clean === 'On-Grid' || clean === 'Off-Grid' || clean === 'Hybrid' || clean === 'Pump Inverter') {
+        return clean;
+      }
+    }
+  }
+
   const combined = [
-    cleanText(product.product_type),
-    cleanText(product.type),
-    cleanText(product.specs?.productType),
-    cleanText(product.specs?.type),
-    cleanText(product.technology),
-    cleanText(product.name),
-    cleanText(product.model),
-    cleanText(product.notes),
-    cleanText(product.description),
+    cleanText(product?.product_type),
+    cleanText(product?.type),
+    cleanText(product?.specs?.productType),
+    cleanText(product?.specs?.type),
+    cleanText(product?.technology),
+    cleanText(product?.name),
+    cleanText(product?.model),
+    cleanText(product?.notes),
+    cleanText(product?.description),
   ].join(' ');
 
   // 1. Pump Inverter (Solar Pumping, VFD, طلمبة، مضخة، ري زراعي)
@@ -100,6 +168,10 @@ export function classifyInverterType(product: any): InverterType {
  * Determines Phase: 'Single Phase' | 'Three Phase'
  */
 export function classifyInverterPhase(product: any): InverterPhase {
+  const specsJson = readSpecsJson(product?.specs_json);
+  if (specsJson.phase === 'Single Phase' || specsJson.phase === 'Three Phase') {
+    return specsJson.phase;
+  }
   const combined = [
     cleanText(product.product_type),
     cleanText(product.type),
@@ -152,35 +224,72 @@ export function classifyInverterPhase(product: any): InverterPhase {
 }
 
 /**
- * Extracts rated power in kW accurately.
+ * Unified safe helper for extracting an inverter's effective power in kW for
+ * display, comparison, filtering, sorting, and matching calculations ONLY.
+ *
+ * Rules:
+ * - Never returns 0, NaN, Infinity, or negative numbers; returns null when unavailable/invalid.
+ * - For Pump Inverter with saved HP, computes HP * 0.746 (rounded to 3 decimal places).
+ * - Does NOT mutate stored product fields (rated_power_kw / power_w).
  */
-export function extractRatedPowerKw(product: any): number {
-  if (product.rated_power_kw && !isNaN(Number(product.rated_power_kw))) {
-    return Number(product.rated_power_kw);
+export function getEffectiveInverterPowerKw(product: any): number | null {
+  if (!product || typeof product !== 'object') return null;
+
+  const invType = classifyInverterType(product);
+  if (invType === 'Pump Inverter') {
+    const hp = getPumpInverterHp(product);
+    if (hp !== null) {
+      const kw = Number((hp * HP_TO_KW_FACTOR).toFixed(3));
+      return Number.isFinite(kw) && kw > 0 ? kw : null;
+    }
   }
-  if (product.specs?.ratedPowerKw && !isNaN(Number(product.specs.ratedPowerKw))) {
-    return Number(product.specs.ratedPowerKw);
+
+  const ratedKw = toPositiveFiniteNumber(product.rated_power_kw);
+  if (ratedKw !== null) return ratedKw;
+
+  const specsRatedKw = toPositiveFiniteNumber(product.specs?.ratedPowerKw);
+  if (specsRatedKw !== null) return specsRatedKw;
+
+  const specsPowerKw = toPositiveFiniteNumber(product.specs?.powerKw);
+  if (specsPowerKw !== null) return specsPowerKw;
+
+  const rawPower = toPositiveFiniteNumber(product.power);
+  if (rawPower !== null) {
+    return rawPower >= 1000 ? rawPower / 1000 : rawPower;
   }
-  if (product.specs?.powerKw && !isNaN(parseFloat(String(product.specs.powerKw)))) {
-    return parseFloat(String(product.specs.powerKw));
-  }
-  if (product.power && !isNaN(Number(product.power))) {
-    const p = Number(product.power);
-    return p >= 1000 ? p / 1000 : p;
-  }
-  if (product.power_w && !isNaN(Number(product.power_w))) {
-    const pw = Number(product.power_w);
-    return pw >= 1000 ? pw / 1000 : pw;
+
+  const rawPowerW = toPositiveFiniteNumber(product.power_w);
+  if (rawPowerW !== null) {
+    return rawPowerW >= 1000 ? rawPowerW / 1000 : rawPowerW;
   }
 
   // Regex extract from model name (e.g. "SUN2000-100KTL" -> 100, "inverter 6kw" -> 6)
   const text = `${product.model || ''} ${product.name || ''}`;
-  const ktlMatch = text.match(/(\d+)\s*(?:ktl|kw|k)/i);
+  const ktlMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:ktl|kw)\b/i);
   if (ktlMatch) {
-    return parseFloat(ktlMatch[1]);
+    const matched = toPositiveFiniteNumber(ktlMatch[1]);
+    if (matched !== null) return matched;
   }
 
-  return 0;
+  return null;
+}
+
+/**
+ * Unified safe helper for extracting an inverter's effective power in Watts (W).
+ * Returns null if power is unavailable/invalid.
+ */
+export function getEffectiveInverterPowerW(product: any): number | null {
+  const kw = getEffectiveInverterPowerKw(product);
+  if (kw === null) return null;
+  const watts = Math.round(kw * 1000);
+  return Number.isFinite(watts) && watts > 0 ? watts : null;
+}
+
+/**
+ * Extracts rated power in kW accurately (returns 0 when unavailable for StructuredInverter numeric compatibility).
+ */
+export function extractRatedPowerKw(product: any): number {
+  return getEffectiveInverterPowerKw(product) ?? 0;
 }
 
 /**
@@ -252,6 +361,10 @@ export function classifyInverterApplications(product: any, type: InverterType, p
  * If not explicitly stated in specs or notes, returns 'Unknown'.
  */
 function extractMpptCount(product: any): number | 'Unknown' {
+  const specsJson = readSpecsJson(product?.specs_json);
+  if (specsJson.mppt_count !== undefined && specsJson.mppt_count !== null && !isNaN(Number(specsJson.mppt_count))) {
+    return Number(specsJson.mppt_count);
+  }
   if (product.mppt_count !== undefined && product.mppt_count !== null && !isNaN(Number(product.mppt_count))) {
     return Number(product.mppt_count);
   }
@@ -319,6 +432,9 @@ function extractMaxPvCurrent(product: any): number | 'Unknown' {
  * Extracts Efficiency without guessing.
  */
 function extractEfficiency(product: any): number | 'Unknown' {
+  if (product.peak_efficiency_percent && !isNaN(Number(product.peak_efficiency_percent)) && Number(product.peak_efficiency_percent) > 0) {
+    return Number(product.peak_efficiency_percent);
+  }
   if (product.efficiency_percent && !isNaN(Number(product.efficiency_percent)) && Number(product.efficiency_percent) > 0) {
     return Number(product.efficiency_percent);
   }
@@ -367,7 +483,13 @@ export function classifyInverter(rawProduct: Product | any): StructuredInverter 
   const mppt_voltage_range_v = rawProduct.pv_mppt_voltage_range_v || rawProduct.specs?.pvMpptVoltageRangeV || rawProduct.specs?.mppt || 'Unknown';
   const max_pv_current_a = extractMaxPvCurrent(rawProduct);
   const mppt_count = extractMpptCount(rawProduct);
-  const max_ac_output_current_a = rawProduct.imp_a || rawProduct.specs?.acOutputCurrentA || 'Unknown';
+  const specsJson = readSpecsJson(rawProduct?.specs_json);
+  const max_ac_output_current_a =
+    specsJson.max_ac_output_current_a ??
+    rawProduct.specs?.maxAcOutputCurrentA ??
+    rawProduct.imp_a ??
+    rawProduct.specs?.acOutputCurrentA ??
+    'Unknown';
   const efficiency_percent = extractEfficiency(rawProduct);
 
   // Grid Information
@@ -382,20 +504,37 @@ export function classifyInverter(rawProduct: Product | any): StructuredInverter 
     : 'Unknown';
   const battery_type = battery_support ? (rawProduct.specs?.batteryType || 'Lithium-Ion / Lead-Acid') : 'Unknown';
   const battery_voltage_range = battery_support 
-    ? (rawProduct.specs?.batteryVoltageRange || (rated_power_kw > 15 ? 'High Voltage' : 'Low Voltage'))
+    ? (specsJson.battery_voltage_range || specsJson.battery_voltage_type || rawProduct.specs?.batteryVoltageRange || (rated_power_kw > 15 ? 'High Voltage' : 'Low Voltage'))
     : 'Unknown';
-  const max_charging_current_a = battery_support ? (rawProduct.specs?.maxChargingCurrentA || 'Unknown') : 'Unknown';
-  const max_discharging_current_a = battery_support ? (rawProduct.specs?.maxDischargingCurrentA || 'Unknown') : 'Unknown';
+  const max_charging_current_a = battery_support
+    ? (rawProduct.max_continuous_charge_current_a ?? rawProduct.max_solar_charger_current_a ?? rawProduct.specs?.maxChargingCurrentA ?? 'Unknown')
+    : 'Unknown';
+  const max_discharging_current_a = battery_support
+    ? (rawProduct.max_continuous_discharge_current_a ?? rawProduct.specs?.maxDischargingCurrentA ?? 'Unknown')
+    : 'Unknown';
 
   // Pump Information
   const isPump = type === 'Pump Inverter';
-  const rawHp = rawProduct.hp || rawProduct.specs?.hp || rawProduct.specs?.horsepower || rawProduct.specs?.horsePower || rawProduct.specs?.pumpHorsepower;
+  const specsJsonHp = specsJson.power_input_unit === 'HP' && specsJson.power_input_value !== undefined
+    ? Number(specsJson.power_input_value)
+    : undefined;
+  const rawHp =
+    (specsJsonHp && Number.isFinite(specsJsonHp) && specsJsonHp > 0 ? specsJsonHp : undefined) ??
+    rawProduct.hp ??
+    rawProduct.specs?.hp ??
+    rawProduct.specs?.horsepower ??
+    rawProduct.specs?.horsePower ??
+    rawProduct.specs?.pumpHorsepower;
   const calculatedHp = isPump ? (rawHp || (rated_power_kw ? Math.round(rated_power_kw * 1.34) : 'Unknown')) : undefined;
   const pump_application = isPump ? (rawProduct.specs?.pumpApplication || 'Agricultural Well & Submersible Pumping') : 'Unknown';
+  const rawHpNum = rawHp !== undefined && rawHp !== null && rawHp !== '' ? Number(rawHp) : NaN;
+  const calcKwFromHp = Number.isFinite(rawHpNum) && rawHpNum > 0 ? Number((rawHpNum * 0.746).toFixed(3)) : null;
   const motor_power_range = isPump 
-    ? (rawHp ? `${rawHp} HP (${rated_power_kw} kW)` : (rawProduct.specs?.motorPowerRange || `${Math.round(rated_power_kw * 1.34)} HP (${rated_power_kw} kW)`)) 
+    ? (rawHp
+        ? (calcKwFromHp !== null ? `${rawHp} HP (≈ ${calcKwFromHp} kW)` : `${rawHp} HP`)
+        : (rawProduct.specs?.motorPowerRange || (rated_power_kw ? `${Math.round(rated_power_kw * 1.34)} HP (${rated_power_kw} kW)` : 'Unknown'))) 
     : 'Unknown';
-  const motor_voltage_v = isPump ? (phase === 'Three Phase' ? '380V AC (3-Phase)' : '220V AC (1-Phase)') : 'Unknown';
+  const motor_voltage_v = isPump ? (rawProduct.ac_voltage_v || (phase === 'Three Phase' ? '380V AC (3-Phase)' : '220V AC (1-Phase)')) : 'Unknown';
   const max_motor_current_a = isPump ? (rawProduct.specs?.maxMotorCurrentA || 'Unknown') : 'Unknown';
   const pump_mppt_range_v = isPump ? (mppt_voltage_range_v !== 'Unknown' ? mppt_voltage_range_v : 'Unknown') : 'Unknown';
 

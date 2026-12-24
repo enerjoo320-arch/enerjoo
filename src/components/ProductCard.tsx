@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Power, Zap, Shield, ArrowLeftRight, ShieldCheck, Grid, MapPin, Edit, Heart, Sparkles, Building2, Trash2, Cpu, Battery as BatteryIcon } from 'lucide-react';
 import { Product } from '../types';
-import { classifyInverter } from '../utils/inverterClassification';
+import { classifyInverter, getEffectiveInverterPowerKw, getPumpInverterHp } from '../utils/inverterClassification';
 import { translations } from '../translations';
 import { motion, useMotionValue, useTransform } from 'motion/react';
 import { useAuth } from '../context/AuthContext';
@@ -94,20 +94,22 @@ export const ProductCard: React.FC<ProductCardProps> = ({
     if (product.category === 'inverters') {
       const inv = classifyInverter(product);
       const specs = [];
-      const hpVal = product.specs?.hp || product.specs?.horsepower || product.specs?.horsePower || product.specs?.pumpHorsepower || (product as any).hp || (inv as any).pump_horsepower_hp;
-      const isPumpInv = inv.type === 'Pump Inverter' || Boolean(hpVal);
+      const hpVal = getPumpInverterHp(product);
+      const effectiveKw = getEffectiveInverterPowerKw(product);
+      const isPumpInv = inv.type === 'Pump Inverter' || hpVal !== null;
       
       // 1. Rated AC Power / Horsepower
-      if (isPumpInv && hpVal && hpVal !== 'Unknown') {
+      if (isPumpInv && hpVal !== null) {
+        const kwText = effectiveKw !== null ? ` (≈ ${effectiveKw} kW)` : '';
         specs.push({
           label: isAr ? 'القدرة (حصان / ك.و)' : 'Power (HP / kW)',
-          value: isAr ? `${hpVal} حصان (${inv.rated_power_kw} kW)` : `${hpVal} HP (${inv.rated_power_kw} kW)`,
+          value: isAr ? `${hpVal} حصان${kwText}` : `${hpVal} HP${kwText}`,
           icon: <Power size={14} className="text-solar-blue" />
         });
       } else {
         specs.push({
           label: isAr ? 'القدرة المقدرة' : 'Rated Power',
-          value: `${inv.rated_power_kw} kW`,
+          value: effectiveKw !== null ? `${effectiveKw} kW` : (isAr ? 'غير محدد' : 'N/A'),
           icon: <Power size={14} className="text-solar-blue" />
         });
       }

@@ -21,6 +21,18 @@ import {
   TierProductRecommendation,
   InverterAgentRecommendationResponse
 } from '../types/inverter';
+import { getEffectiveInverterPowerKw, getPumpInverterHp } from './inverterClassification';
+
+function formatInverterPowerLabel(inv: StructuredInverter, isAr: boolean = false): string {
+  const kw = getEffectiveInverterPowerKw(inv);
+  const hp = inv.type === 'Pump Inverter' ? getPumpInverterHp(inv) : null;
+  if (hp !== null && kw !== null) {
+    return isAr ? `${hp} HP (≈ ${kw} kW)` : `${hp} HP (≈ ${kw} kW)`;
+  }
+  if (hp !== null) return `${hp} HP`;
+  if (kw !== null) return `${kw} kW`;
+  return isAr ? 'غير محدد' : 'N/A';
+}
 
 /**
  * Parses freeform natural language text (Arabic or English) into structured query criteria.
@@ -282,26 +294,36 @@ export function matchInverters(
     }
 
     // 4. Power Proximity (Weight: 20 pts)
-    let powerDiffKw = 0;
+    const invPowerKw = getEffectiveInverterPowerKw(inv);
+    let powerDiffKw = Number.POSITIVE_INFINITY;
     let powerScore = 0;
-    if (criteria.rated_power_kw && criteria.rated_power_kw > 0) {
-      powerDiffKw = Math.abs(inv.rated_power_kw - criteria.rated_power_kw);
-      const relativeDiff = powerDiffKw / criteria.rated_power_kw;
-
-      if (relativeDiff === 0) {
-        powerScore = 20;
-      } else if (relativeDiff <= 0.18) {
-        // Within 18% (e.g. 100kW vs 115kW or 10kW vs 11kW or 10kW vs 12kW)
-        powerScore = 16;
-      } else {
-        // Severe power mismatch (e.g. asking 100kW and getting 70kW or 20kW) -> eliminate from compatible
+    if (criteria.rated_power_kw && Number.isFinite(criteria.rated_power_kw) && criteria.rated_power_kw > 0) {
+      if (invPowerKw === null) {
         powerScore = 0;
         isCompatible = false;
-        discrepanciesAr.push(`القدرة (${inv.rated_power_kw} kW) تختلف عن المطلوب (${criteria.rated_power_kw} kW)`);
-        discrepanciesEn.push(`Power capacity (${inv.rated_power_kw} kW) deviates from required (${criteria.rated_power_kw} kW)`);
+        discrepanciesAr.push('القدرة الكهربائية غير متوفرة لهذا المنتج');
+        discrepanciesEn.push('Power capacity is unavailable for this product');
+      } else {
+        powerDiffKw = Math.abs(invPowerKw - criteria.rated_power_kw);
+        const relativeDiff = powerDiffKw / criteria.rated_power_kw;
+
+        if (relativeDiff === 0) {
+          powerScore = 20;
+        } else if (relativeDiff <= 0.18) {
+          // Within 18% (e.g. 100kW vs 115kW or 10kW vs 11kW or 10kW vs 12kW)
+          powerScore = 16;
+        } else {
+          // Severe power mismatch (e.g. asking 100kW and getting 70kW or 20kW) -> eliminate from compatible
+          powerScore = 0;
+          isCompatible = false;
+          const powerLabel = formatInverterPowerLabel(inv, true);
+          discrepanciesAr.push(`القدرة (${powerLabel}) تختلف عن المطلوب (${criteria.rated_power_kw} kW)`);
+          discrepanciesEn.push(`Power capacity (${formatInverterPowerLabel(inv, false)}) deviates from required (${criteria.rated_power_kw} kW)`);
+        }
       }
       score += powerScore;
     } else {
+      powerDiffKw = 0;
       score += 15;
     }
 
@@ -346,13 +368,14 @@ export function matchInverters(
       reasonsAr.push(`مطابق تماماً للنوع المطلوب (${inv.type})`);
       reasonsEn.push(`Matches requested type (${inv.type})`);
     }
-    if (criteria.rated_power_kw) {
+    if (criteria.rated_power_kw && Number.isFinite(criteria.rated_power_kw) && criteria.rated_power_kw > 0 && invPowerKw !== null) {
+      const pLabel = formatInverterPowerLabel(inv, true);
       if (powerDiffKw === 0) {
-        reasonsAr.push(`القدرة مطابقة 100% (${inv.rated_power_kw} kW)`);
-        reasonsEn.push(`Exact power match (${inv.rated_power_kw} kW)`);
-      } else {
-        reasonsAr.push(`قدرة قريبة جداً (${inv.rated_power_kw} kW بفارق ${powerDiffKw.toFixed(1)} kW)`);
-        reasonsEn.push(`Close capacity (${inv.rated_power_kw} kW, diff ${powerDiffKw.toFixed(1)} kW)`);
+        reasonsAr.push(`القدرة مطابقة 100% (${pLabel})`);
+        reasonsEn.push(`Exact power match (${formatInverterPowerLabel(inv, false)})`);
+      } else if (Number.isFinite(powerDiffKw)) {
+        reasonsAr.push(`قدرة قريبة جداً (${pLabel} بفارق ${powerDiffKw.toFixed(1)} kW)`);
+        reasonsEn.push(`Close capacity (${formatInverterPowerLabel(inv, false)}, diff ${powerDiffKw.toFixed(1)} kW)`);
       }
     }
     if (phaseMatch && criteria.phase) {
@@ -498,9 +521,9 @@ export function buildInverterComparisonTable(
       key: 'rated_power',
       label: 'Rated Power',
       labelAr: 'القدرة الإسمية (kW)',
-      bestMatch: `${bestMatch.rated_power_kw} kW`,
-      alternative: alternative ? `${alternative.rated_power_kw} kW` : undefined,
-      bestValue: bestValue ? `${bestValue.rated_power_kw} kW` : undefined
+      bestMatch: formatInverterPowerLabel(bestMatch, true),
+      alternative: alternative ? formatInverterPowerLabel(alternative, true) : undefined,
+      bestValue: bestValue ? formatInverterPowerLabel(bestValue, true) : undefined
     },
     {
       key: 'type',
@@ -608,7 +631,7 @@ function createTierRecommendation(
     name: inv.name,
     nameAr: inv.nameAr,
     type: inv.type,
-    rated_power_kw: inv.rated_power_kw,
+    rated_power_kw: getEffectiveInverterPowerKw(inv) ?? 0,
     phase: inv.phase,
     efficiency_percent: inv.efficiency_percent ?? 'Unknown',
     mppt_count: inv.mppt_count ?? 'Unknown',
@@ -666,13 +689,18 @@ export function buildAgentInverterRecommendation(
     const alternativeResult = compatibleMatches.find(m => m.product.id !== bestInv.id) || null;
     const altInv = alternativeResult?.product;
 
-    // Pick Best Value: Lowest price per kW or lowest absolute price among compatible products
+    // Pick Best Value: Lowest price per kW among compatible products with valid positive power
     const sortedByValue = compatibleMatches
-      .filter(m => m.product.price > 0)
+      .filter(m => {
+        const kw = getEffectiveInverterPowerKw(m.product);
+        return Number.isFinite(m.product.price) && m.product.price > 0 && kw !== null && kw > 0;
+      })
       .slice()
       .sort((a, b) => {
-        const pkwA = a.product.price / a.product.rated_power_kw;
-        const pkwB = b.product.price / b.product.rated_power_kw;
+        const kwA = getEffectiveInverterPowerKw(a.product)!;
+        const kwB = getEffectiveInverterPowerKw(b.product)!;
+        const pkwA = a.product.price / kwA;
+        const pkwB = b.product.price / kwB;
         return pkwA - pkwB;
       });
 
@@ -687,11 +715,13 @@ export function buildAgentInverterRecommendation(
     const diffsAr: string[] = [];
     const diffsEn: string[] = [];
 
+    const bestKw = getEffectiveInverterPowerKw(bestInv);
+    const altKw = altInv ? getEffectiveInverterPowerKw(altInv) : null;
     if (altInv) {
-      if (altInv.rated_power_kw !== bestInv.rated_power_kw) {
-        const diffKw = altInv.rated_power_kw - bestInv.rated_power_kw;
-        diffsAr.push(`القدرة: ${altInv.rated_power_kw} kW (${diffKw > 0 ? 'أعلى بمقدار' : 'أقل بمقدار'} ${Math.abs(diffKw)} kW)`);
-        diffsEn.push(`Power: ${altInv.rated_power_kw} kW (${diffKw > 0 ? '+' : ''}${diffKw} kW)`);
+      if (altKw !== null && bestKw !== null && altKw !== bestKw) {
+        const diffKw = Number((altKw - bestKw).toFixed(3));
+        diffsAr.push(`القدرة: ${formatInverterPowerLabel(altInv, true)} (${diffKw > 0 ? 'أعلى بمقدار' : 'أقل بمقدار'} ${Math.abs(diffKw)} kW)`);
+        diffsEn.push(`Power: ${formatInverterPowerLabel(altInv, false)} (${diffKw > 0 ? '+' : ''}${diffKw} kW)`);
       }
       if (typeof altInv.efficiency_percent === 'number' && typeof bestInv.efficiency_percent === 'number') {
         const effDiff = (altInv.efficiency_percent - bestInv.efficiency_percent).toFixed(1);
@@ -714,8 +744,10 @@ export function buildAgentInverterRecommendation(
       }
     }
 
+    const bestPowerLabelAr = formatInverterPowerLabel(bestInv, true);
+    const bestPowerLabelEn = formatInverterPowerLabel(bestInv, false);
     const whyBestMatchAr = [
-      `مطابقة تامة للقدرة المطلوبة (${bestInv.rated_power_kw} kW).`,
+      `مطابقة تامة للقدرة المطلوبة (${bestPowerLabelAr}).`,
       `متوافق مع الطور الشبكي (${bestInv.phase}).`,
       `تصنيف ${bestInv.type} مثالي للاستخدام (${bestInv.application.join(' / ')}).`,
       typeof bestInv.efficiency_percent === 'number' ? `كفاءة تشغيل ممتازة (${bestInv.efficiency_percent}%).` : null,
@@ -724,7 +756,7 @@ export function buildAgentInverterRecommendation(
     ].filter(Boolean).join(' ');
 
     const whyBestMatchEn = [
-      `Exact power capacity match (${bestInv.rated_power_kw} kW).`,
+      `Exact power capacity match (${bestPowerLabelEn}).`,
       `Grid phase match (${bestInv.phase}).`,
       `${bestInv.type} classification designed for ${bestInv.application.join(', ')}.`,
       typeof bestInv.efficiency_percent === 'number' ? `High efficiency of ${bestInv.efficiency_percent}%.` : null,
@@ -752,12 +784,16 @@ export function buildAgentInverterRecommendation(
         )
       : null;
 
+    const valPowerKw = valInv ? getEffectiveInverterPowerKw(valInv) : null;
+    const pricePerKwAr = valInv && valPowerKw !== null && valPowerKw > 0 && Number.isFinite(valInv.price / valPowerKw)
+      ? `أفضل سعر لكل كيلوواط قدرة (${Math.round(valInv.price / valPowerKw).toLocaleString('ar-EG')} ج.م/kW).`
+      : `أفضل قيمة مقابل السعر (${valInv ? valInv.price.toLocaleString('ar-EG') : ''} ج.م).`;
     const bestValueTier = valInv && distinctValResult
       ? createTierRecommendation(
           valInv,
           'best_value',
           distinctValResult.score,
-          `أفضل سعر لكل كيلوواط قدرة (${Math.round(valInv.price / valInv.rated_power_kw).toLocaleString('ar-EG')} ج.م/kW).`,
+          pricePerKwAr,
           `Best value per kW power ratio.`,
           `سعر اقتصادي: ${valInv.price.toLocaleString('ar-EG')} ج.م`
         )
@@ -773,7 +809,7 @@ export function buildAgentInverterRecommendation(
     // Formatted conversational response in Arabic
     let convAr = `⚡ **أفضل اختيار من كتالوج Enerjoo:**\n`;
     convAr += `**${bestInv.brand} ${bestInv.model}**\n`;
-    convAr += `• القدرة: **${bestInv.rated_power_kw} kW**\n`;
+    convAr += `• القدرة: **${bestPowerLabelAr}**\n`;
     convAr += `• الطور: **${bestInv.phase}**\n`;
     convAr += `• النوع: **${bestInv.type}**\n`;
     if (typeof bestInv.efficiency_percent === 'number') {
@@ -789,14 +825,14 @@ export function buildAgentInverterRecommendation(
 
     if (altInv) {
       convAr += `🔄 **البديل المقترح:**\n`;
-      convAr += `**${altInv.brand} ${altInv.model}** (${altInv.rated_power_kw} kW / ${altInv.phase})\n`;
+      convAr += `**${altInv.brand} ${altInv.model}** (${formatInverterPowerLabel(altInv, true)} / ${altInv.phase})\n`;
       convAr += `• الفرق: ${diffsAr.join(' | ')}\n`;
       convAr += `• السعر: ${altInv.price > 0 ? altInv.price.toLocaleString('ar-EG') + ' ج.م' : 'حسب العرض'}\n\n`;
     }
 
     if (valInv) {
       convAr += `💎 **أفضل قيمة مقابل السعر:**\n`;
-      convAr += `**${valInv.brand} ${valInv.model}** (${valInv.rated_power_kw} kW)\n`;
+      convAr += `**${valInv.brand} ${valInv.model}** (${formatInverterPowerLabel(valInv, true)})\n`;
       convAr += `• السعر: ${valInv.price.toLocaleString('ar-EG')} ج.م\n\n`;
     }
 
@@ -818,7 +854,7 @@ export function buildAgentInverterRecommendation(
       all_compatible_count: compatibleMatches.length,
       all_compatible_matches: compatibleMatches,
       conversational_response_ar: convAr,
-      conversational_response_en: `Best match: ${bestInv.brand} ${bestInv.model} (${bestInv.rated_power_kw} kW, ${bestInv.phase}).`
+      conversational_response_en: `Best match: ${bestInv.brand} ${bestInv.model} (${bestPowerLabelEn}, ${bestInv.phase}).`
     };
   }
 
@@ -844,7 +880,7 @@ export function buildAgentInverterRecommendation(
   closestCandidates.forEach((cand, idx) => {
     const p = cand.product;
     convAr += `${idx + 1}. **${p.brand} ${p.model}**\n`;
-    convAr += `   • القدرة: ${p.rated_power_kw} kW | الطور: ${p.phase} | النوع: ${p.type}\n`;
+    convAr += `   • القدرة: ${formatInverterPowerLabel(p, true)} | الطور: ${p.phase} | النوع: ${p.type}\n`;
     convAr += `   • **فارق التطابق:** ${cand.discrepancyAr || 'مواصفة مختلفة'}\n`;
     convAr += `   • السعر: ${p.price > 0 ? p.price.toLocaleString('ar-EG') + ' ج.م' : 'حسب العرض'}\n`;
     convAr += `   • [عرض في الكتالوج](/product/${p.id})\n\n`;

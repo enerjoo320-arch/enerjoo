@@ -2460,26 +2460,49 @@ async function handleChat(request, env) {
   }, 200, request);
 }
 __name(handleChat, "handleChat");
-var _hasOwnerUidColumnCache = null;
+var _hasOwnerUidColumnCache = /* @__PURE__ */ new WeakMap();
 async function hasOwnerUidColumn(db) {
-  if (_hasOwnerUidColumnCache !== null) return _hasOwnerUidColumnCache;
+  if (_hasOwnerUidColumnCache.has(db)) return _hasOwnerUidColumnCache.get(db);
   try {
     const tableInfo = await db.prepare("PRAGMA table_info(products)").all();
     const cols = (tableInfo?.results || []).map((c) => String(c.name).toLowerCase());
-    _hasOwnerUidColumnCache = cols.includes("owner_uid");
-    return _hasOwnerUidColumnCache;
+    const hasCol = cols.includes("owner_uid");
+    _hasOwnerUidColumnCache.set(db, hasCol);
+    return hasCol;
   } catch {
     return false;
   }
 }
 __name(hasOwnerUidColumn, "hasOwnerUidColumn");
+var _hasProductsIdColumnCache = /* @__PURE__ */ new WeakMap();
+async function hasProductsIdColumn(db) {
+  if (_hasProductsIdColumnCache.has(db)) return _hasProductsIdColumnCache.get(db);
+  try {
+    const tableInfo = await db.prepare("PRAGMA table_info(products)").all();
+    const cols = (tableInfo?.results || []).map((c) => String(c.name).toLowerCase());
+    const hasId = cols.includes("id");
+    _hasProductsIdColumnCache.set(db, hasId);
+    return hasId;
+  } catch {
+    return false;
+  }
+}
+__name(hasProductsIdColumn, "hasProductsIdColumn");
+async function findProductById(db, identifier, columns = "*") {
+  let row = await db.prepare(`SELECT ${columns} FROM products WHERE product_id = ?`).bind(identifier).first();
+  if (!row && await hasProductsIdColumn(db)) {
+    row = await db.prepare(`SELECT ${columns} FROM products WHERE id = ?`).bind(identifier).first();
+  }
+  return row || null;
+}
+__name(findProductById, "findProductById");
 async function handleProducts(request, env, path, method) {
   const cleanPath = path.replace(/^\/api/, "");
   const parts = cleanPath.split("/").filter(Boolean);
   const productId = parts[1] ? decodeURIComponent(parts[1]) : void 0;
   if (method === "GET") {
     if (productId) {
-      const row = await env.DB.prepare("SELECT * FROM products WHERE product_id = ? OR id = ?").bind(productId, productId).first();
+      const row = await findProductById(env.DB, productId, "*");
       if (!row) return errorJson(`Product not found: ${productId}`, 404, request);
       return successJson({ product: row }, 200, request);
     }
@@ -2573,9 +2596,7 @@ async function handleProducts(request, env, path, method) {
     if (!body.product_id || !body.brand || !body.model) {
       return errorJson("Missing required fields: product_id, brand, model", 400, request);
     }
-    const existingRow = await env.DB.prepare(
-      "SELECT * FROM products WHERE product_id = ? OR id = ?"
-    ).bind(body.product_id, body.product_id).first();
+    const existingRow = await findProductById(env.DB, String(body.product_id), "*");
     if (existingRow && authCheck.role === "supplier") {
       const existingOwnerUid = existingRow.owner_uid ? String(existingRow.owner_uid).trim() : null;
       if (!existingOwnerUid || existingOwnerUid !== authCheck.uid) {
@@ -2880,10 +2901,7 @@ async function handleProducts(request, env, path, method) {
       );
     }
     if (!productId) return errorJson("Product ID required in path", 400, request);
-    let existing = await env.DB.prepare("SELECT * FROM products WHERE product_id = ?").bind(productId).first();
-    if (!existing) {
-      existing = await env.DB.prepare("SELECT * FROM products WHERE id = ?").bind(productId).first();
-    }
+    const existing = await findProductById(env.DB, productId, "*");
     if (!existing) return errorJson(`Product not found: ${productId}`, 404, request);
     const targetProductId = existing.product_id ? String(existing.product_id).trim() : "";
     if (!targetProductId) {
@@ -3072,10 +3090,7 @@ async function handleProducts(request, env, path, method) {
         return errorJson(`Failed to delete all products: ${err?.message || err}`, 500, request);
       }
     }
-    let existing = await env.DB.prepare("SELECT * FROM products WHERE product_id = ?").bind(productId).first();
-    if (!existing) {
-      existing = await env.DB.prepare("SELECT * FROM products WHERE id = ?").bind(productId).first();
-    }
+    const existing = await findProductById(env.DB, productId, "*");
     if (!existing) return errorJson(`Product not found: ${productId}`, 404, request);
     const targetProductId = existing.product_id ? String(existing.product_id).trim() : "";
     if (!targetProductId) {
@@ -4258,7 +4273,7 @@ async function handleProductReviews(request, env, path, method) {
     if (isNaN(rating) || rating < 1 || rating > 5) {
       return errorJson("Rating must be an integer between 1 and 5", 400, request);
     }
-    const productExists = await env.DB.prepare("SELECT product_id FROM products WHERE product_id = ? OR id = ?").bind(productId, productId).first();
+    const productExists = await findProductById(env.DB, String(productId), "product_id");
     if (!productExists) {
       return errorJson(`Referenced product '${productId}' does not exist in catalog`, 404, request);
     }

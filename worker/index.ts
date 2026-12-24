@@ -1951,17 +1951,244 @@ async function handleChat(request: Request, env: Env): Promise<Response> {
   }, 200, request);
 }
 
-let _hasOwnerUidColumnCache: boolean | null = null;
+const _hasOwnerUidColumnCache = new WeakMap<object, boolean>();
 export async function hasOwnerUidColumn(db: D1Database): Promise<boolean> {
-  if (_hasOwnerUidColumnCache !== null) return _hasOwnerUidColumnCache;
+  if (_hasOwnerUidColumnCache.has(db)) return _hasOwnerUidColumnCache.get(db)!;
   try {
     const tableInfo = await db.prepare("PRAGMA table_info(products)").all();
     const cols = (tableInfo?.results || []).map((c: any) => String(c.name).toLowerCase());
-    _hasOwnerUidColumnCache = cols.includes('owner_uid');
-    return _hasOwnerUidColumnCache;
+    const hasCol = cols.includes('owner_uid');
+    _hasOwnerUidColumnCache.set(db, hasCol);
+    return hasCol;
   } catch {
     return false;
   }
+}
+
+const _hasProductsIdColumnCache = new WeakMap<object, boolean>();
+async function hasProductsIdColumn(db: D1Database): Promise<boolean> {
+  if (_hasProductsIdColumnCache.has(db)) return _hasProductsIdColumnCache.get(db)!;
+  try {
+    const tableInfo = await db.prepare("PRAGMA table_info(products)").all();
+    const cols = (tableInfo?.results || []).map((c: any) => String(c.name).toLowerCase());
+    const hasId = cols.includes('id');
+    _hasProductsIdColumnCache.set(db, hasId);
+    return hasId;
+  } catch {
+    return false;
+  }
+}
+
+const _hasSpecsJsonColumnCache = new WeakMap<object, boolean>();
+async function hasSpecsJsonColumn(db: D1Database): Promise<boolean> {
+  if (_hasSpecsJsonColumnCache.has(db)) return _hasSpecsJsonColumnCache.get(db)!;
+  try {
+    const tableInfo = await db.prepare("PRAGMA table_info(products)").all();
+    const cols = (tableInfo?.results || []).map((c: any) => String(c.name).toLowerCase());
+    const hasCol = cols.includes('specs_json');
+    _hasSpecsJsonColumnCache.set(db, hasCol);
+    return hasCol;
+  } catch {
+    return false;
+  }
+}
+
+const MAX_SPECS_JSON_BYTES = 16384;
+const DANGEROUS_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function sanitizeSpecsJsonObject(input: Record<string, any>, depth = 0): Record<string, any> {
+  if (depth > 4) return {};
+  const clean: Record<string, any> = {};
+  for (const [k, v] of Object.entries(input)) {
+    if (DANGEROUS_JSON_KEYS.has(k)) continue;
+    if (v === undefined) continue;
+    if (v === null || typeof v === 'boolean') {
+      clean[k] = v;
+    } else if (typeof v === 'number') {
+      if (Number.isFinite(v)) clean[k] = v;
+    } else if (typeof v === 'string') {
+      clean[k] = v.trim().slice(0, 500);
+    } else if (Array.isArray(v)) {
+      clean[k] = v.slice(0, 30).map((item) =>
+        item && typeof item === 'object' && !Array.isArray(item)
+          ? sanitizeSpecsJsonObject(item, depth + 1)
+          : typeof item === 'string'
+          ? item.trim().slice(0, 200)
+          : item
+      );
+    } else if (typeof v === 'object') {
+      clean[k] = sanitizeSpecsJsonObject(v, depth + 1);
+    }
+  }
+  return clean;
+}
+
+function parseExistingSpecsJson(raw: unknown): Record<string, any> {
+  if (!raw) return {};
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
+    return sanitizeSpecsJsonObject(raw as Record<string, any>);
+  }
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? sanitizeSpecsJsonObject(parsed)
+        : {};
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+function normalizeSpecsJson(raw: unknown): {
+  provided: boolean;
+  value: string | null;
+  obj: Record<string, any> | null;
+  error?: string;
+} {
+  if (raw === undefined) return { provided: false, value: null, obj: null };
+  if (raw === null || raw === '') return { provided: true, value: null, obj: null };
+
+  let obj: unknown;
+  if (typeof raw === 'string') {
+    if (raw.length > MAX_SPECS_JSON_BYTES) {
+      return { provided: true, value: null, obj: null, error: 'specs_json exceeds maximum allowed size (16KB)' };
+    }
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      return { provided: true, value: null, obj: null, error: 'specs_json must be valid JSON' };
+    }
+  } else if (typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = raw;
+  } else {
+    return { provided: true, value: null, obj: null, error: 'specs_json must be a JSON object' };
+  }
+
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return { provided: true, value: null, obj: null, error: 'specs_json must be a JSON object' };
+  }
+
+  let rawSerialized = '';
+  try {
+    rawSerialized = JSON.stringify(obj);
+  } catch {
+    return { provided: true, value: null, obj: null, error: 'specs_json must be serializable JSON' };
+  }
+  if (rawSerialized.length > MAX_SPECS_JSON_BYTES) {
+    return { provided: true, value: null, obj: null, error: 'specs_json exceeds maximum allowed size (16KB)' };
+  }
+
+  const sanitized = sanitizeSpecsJsonObject(obj as Record<string, any>);
+  const serialized = JSON.stringify(sanitized);
+  if (serialized.length > MAX_SPECS_JSON_BYTES) {
+    return { provided: true, value: null, obj: null, error: 'specs_json exceeds maximum allowed size (16KB)' };
+  }
+  return { provided: true, value: serialized, obj: sanitized };
+}
+
+// Existing nullable D1 columns in `products` table used by inverters (no invented columns)
+const INVERTER_TYPE_SPECIFIC_D1_COLUMNS = [
+  'rated_power_kw',
+  'power_w',
+  'max_pv_array_power_w',
+  'max_pv_input_current_a',
+  'peak_efficiency_percent',
+  'efficiency_percent',
+  'battery_voltage_v',
+  'nominal_voltage_v',
+  'max_solar_charger_current_a',
+  'max_ac_charger_current_a',
+  'surge_power_w',
+  'max_continuous_charge_current_a',
+  'max_continuous_discharge_current_a',
+  'max_output_power_kw',
+  'transfer_time_ms',
+  'ac_voltage_v',
+  'pv_mppt_voltage_range_v',
+  'max_pv_open_circuit_voltage_v',
+] as const;
+
+const INVERTER_ALLOWED_D1_COLUMNS: Record<string, Set<string>> = {
+  'On-Grid': new Set([
+    'rated_power_kw',
+    'power_w',
+    'pv_mppt_voltage_range_v',
+    'max_pv_open_circuit_voltage_v',
+    'max_pv_array_power_w',
+    'max_pv_input_current_a',
+    'peak_efficiency_percent',
+    'efficiency_percent',
+  ]),
+  'Off-Grid': new Set([
+    'rated_power_kw',
+    'power_w',
+    'pv_mppt_voltage_range_v',
+    'max_pv_array_power_w',
+    'battery_voltage_v',
+    'nominal_voltage_v',
+    'max_solar_charger_current_a',
+    'max_ac_charger_current_a',
+    'surge_power_w',
+  ]),
+  'Hybrid': new Set([
+    'rated_power_kw',
+    'power_w',
+    'pv_mppt_voltage_range_v',
+    'max_pv_array_power_w',
+    'max_continuous_charge_current_a',
+    'max_continuous_discharge_current_a',
+    'max_output_power_kw',
+    'transfer_time_ms',
+  ]),
+  'Pump Inverter': new Set([
+    'pv_mppt_voltage_range_v',
+    'max_pv_open_circuit_voltage_v',
+    'ac_voltage_v',
+  ]),
+};
+
+function normalizeInverterTypeName(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.trim();
+  if (clean in INVERTER_ALLOWED_D1_COLUMNS) return clean;
+  const low = clean.toLowerCase();
+  if (low === 'on-grid' || low === 'on grid' || low === 'on-grid inverter') return 'On-Grid';
+  if (low === 'off-grid' || low === 'off grid' || low === 'off-grid inverter') return 'Off-Grid';
+  if (low === 'hybrid' || low === 'hybrid inverter') return 'Hybrid';
+  if (low === 'pump inverter' || low === 'solar pump inverter' || low === 'pump') return 'Pump Inverter';
+  return null;
+}
+
+function isInverterProductCategory(raw: unknown): boolean {
+  if (typeof raw !== 'string') return false;
+  return raw.trim().toLowerCase().includes('inverter');
+}
+
+function buildPostInverterColExpr(col: string, isTypeChange: boolean, incomingType: string | null): string {
+  if (isTypeChange && incomingType && INVERTER_ALLOWED_D1_COLUMNS[incomingType]) {
+    return INVERTER_ALLOWED_D1_COLUMNS[incomingType].has(col)
+      ? `${col} = excluded.${col}`
+      : `${col} = NULL`;
+  }
+  return `${col} = COALESCE(excluded.${col}, products.${col})`;
+}
+
+async function findProductById(
+  db: D1Database,
+  identifier: string,
+  columns: '*' | 'product_id' = '*'
+): Promise<any | null> {
+  let row: any = await db.prepare(`SELECT ${columns} FROM products WHERE product_id = ?`)
+    .bind(identifier)
+    .first();
+  if (!row && (await hasProductsIdColumn(db))) {
+    row = await db.prepare(`SELECT ${columns} FROM products WHERE id = ?`)
+      .bind(identifier)
+      .first();
+  }
+  return row || null;
 }
 
 // ============================================================================
@@ -1975,9 +2202,7 @@ async function handleProducts(request: Request, env: Env, path: string, method: 
   // 1. GET: Public catalog read access
   if (method === 'GET') {
     if (productId) {
-      const row = await env.DB.prepare('SELECT * FROM products WHERE product_id = ? OR id = ?')
-        .bind(productId, productId)
-        .first();
+      const row = await findProductById(env.DB, productId, '*');
       if (!row) return errorJson(`Product not found: ${productId}`, 404, request);
       return successJson({ product: row }, 200, request);
     }
@@ -2090,12 +2315,8 @@ async function handleProducts(request: Request, env: Env, path: string, method: 
       return errorJson('Missing required fields: product_id, brand, model', 400, request);
     }
 
-    // Check if a product with this product_id already exists in D1
-    const existingRow: any = await env.DB.prepare(
-      'SELECT * FROM products WHERE product_id = ? OR id = ?'
-    )
-      .bind(body.product_id, body.product_id)
-      .first();
+    // Check if a product with this product_id already exists in D1 (supports schemas with or without id column)
+    const existingRow: any = await findProductById(env.DB, String(body.product_id), '*');
 
     // Fixed: Correctly inspect existingRow.owner_uid without ReferenceError
     if (existingRow && authCheck.role === 'supplier') {
@@ -2127,7 +2348,67 @@ async function handleProducts(request: Request, env: Env, path: string, method: 
       body.supplier_id = body.supplier;
     }
 
+    const specsNorm = normalizeSpecsJson(rawBody?.specs_json);
+    if (specsNorm.error) {
+      return json(
+        {
+          ok: false,
+          success: false,
+          field: 'specs_json',
+          error: {
+            code: 'INVALID_SPECS_JSON',
+            field: 'specs_json',
+            message: specsNorm.error,
+          },
+          message: specsNorm.error,
+        },
+        400,
+        request
+      );
+    }
+
     const hasOwnerCol = await hasOwnerUidColumn(env.DB);
+    const hasSpecsCol = await hasSpecsJsonColumn(env.DB);
+
+    const existingType = existingRow?.product_type ? String(existingRow.product_type).trim() : null;
+    const incomingType = body.product_type ? String(body.product_type).trim() : null;
+    const normExistingType = normalizeInverterTypeName(existingType);
+    const normIncomingType = normalizeInverterTypeName(incomingType);
+    const isInverterPost =
+      isInverterProductCategory(body.product_category) ||
+      isInverterProductCategory(existingRow?.product_category);
+    const isInverterTypeChangeInPost = Boolean(
+      existingRow &&
+        isInverterPost &&
+        normExistingType &&
+        normIncomingType &&
+        normExistingType !== normIncomingType
+    );
+
+    const shouldReplaceSpecsInPost =
+      hasSpecsCol &&
+      specsNorm.provided &&
+      (rawBody?.replace_specs_json === true || isInverterTypeChangeInPost ||
+        (incomingType !== null && existingType !== null && existingType !== incomingType));
+
+    let postSpecsJsonValue: string | null = null;
+    if (specsNorm.provided) {
+      if (shouldReplaceSpecsInPost || !existingRow || specsNorm.obj === null) {
+        postSpecsJsonValue = specsNorm.value;
+      } else {
+        const merged = { ...parseExistingSpecsJson(existingRow.specs_json), ...specsNorm.obj };
+        postSpecsJsonValue = JSON.stringify(merged);
+      }
+    }
+
+    const postSpecsUpsertExpr = hasSpecsCol
+      ? shouldReplaceSpecsInPost
+        ? '\n          specs_json = excluded.specs_json,'
+        : '\n          specs_json = COALESCE(excluded.specs_json, products.specs_json),'
+      : '';
+
+    const pExpr = (col: string) => buildPostInverterColExpr(col, isInverterTypeChangeInPost, normIncomingType);
+
     let query: string;
     let bindParams: any[];
 
@@ -2148,11 +2429,11 @@ async function handleProducts(request: Request, env: Env, path: string, method: 
           dimensions_mm, machine_dimensions_w_h_d_mm, weight_kg, nw_kg, gw_kg,
           front_glass, back_glass, frame, connector_type, junction_box,
           operating_temperature, storage_temperature, warranty_years, price_egp,
-          supplier, availability, image_url, notes, owner_uid, created_at, updated_at
+          supplier, availability, image_url, notes, owner_uid${hasSpecsCol ? ', specs_json' : ''}, created_at, updated_at
         ) VALUES (
           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?, datetime('now'), datetime('now')
+          ?, ?, ?, ?, ?${hasSpecsCol ? ', ?' : ''}, datetime('now'), datetime('now')
         )
         ON CONFLICT(product_id) DO UPDATE SET
           product_category = excluded.product_category,
@@ -2162,19 +2443,29 @@ async function handleProducts(request: Request, env: Env, path: string, method: 
           technology = excluded.technology,
           cell_type = excluded.cell_type,
           number_of_cells = excluded.number_of_cells,
-          power_w = excluded.power_w,
-          rated_power_kw = excluded.rated_power_kw,
-          ac_voltage_v = excluded.ac_voltage_v,
-          battery_voltage_v = excluded.battery_voltage_v,
-          nominal_voltage_v = excluded.nominal_voltage_v,
-          capacity_ah = excluded.capacity_ah,
-          max_pv_open_circuit_voltage_v = excluded.max_pv_open_circuit_voltage_v,
-          pv_mppt_voltage_range_v = excluded.pv_mppt_voltage_range_v,
+          ${pExpr('power_w')},
+          ${pExpr('rated_power_kw')},
+          ${pExpr('surge_power_w')},
+          ${pExpr('ac_voltage_v')},
+          ${pExpr('peak_efficiency_percent')},
+          ${pExpr('transfer_time_ms')},
+          ${pExpr('battery_voltage_v')},
+          ${pExpr('nominal_voltage_v')},
+          capacity_ah = COALESCE(excluded.capacity_ah, products.capacity_ah),
+          ${pExpr('max_output_power_kw')},
+          ${pExpr('max_continuous_charge_current_a')},
+          ${pExpr('max_continuous_discharge_current_a')},
+          ${pExpr('max_pv_open_circuit_voltage_v')},
+          ${pExpr('max_pv_array_power_w')},
+          ${pExpr('max_pv_input_current_a')},
+          ${pExpr('pv_mppt_voltage_range_v')},
+          ${pExpr('max_solar_charger_current_a')},
+          ${pExpr('max_ac_charger_current_a')},
           vmp_v = excluded.vmp_v,
           voc_v = excluded.voc_v,
           imp_a = excluded.imp_a,
           isc_a = excluded.isc_a,
-          efficiency_percent = excluded.efficiency_percent,
+          ${pExpr('efficiency_percent')},
           dimensions_mm = excluded.dimensions_mm,
           weight_kg = excluded.weight_kg,
           warranty_years = excluded.warranty_years,
@@ -2183,7 +2474,7 @@ async function handleProducts(request: Request, env: Env, path: string, method: 
           availability = excluded.availability,
           image_url = COALESCE(excluded.image_url, products.image_url),
           notes = excluded.notes,
-          owner_uid = COALESCE(products.owner_uid, excluded.owner_uid),
+          owner_uid = COALESCE(products.owner_uid, excluded.owner_uid),${postSpecsUpsertExpr}
           updated_at = datetime('now')
       `;
       bindParams = [
@@ -2251,7 +2542,8 @@ async function handleProducts(request: Request, env: Env, path: string, method: 
         body.availability || 'Available',
         body.image_url || null,
         body.notes || null,
-        body.owner_uid || null
+        body.owner_uid || null,
+        ...(hasSpecsCol ? [postSpecsJsonValue] : []),
       ];
     } else {
       query = `
@@ -2270,11 +2562,11 @@ async function handleProducts(request: Request, env: Env, path: string, method: 
           dimensions_mm, machine_dimensions_w_h_d_mm, weight_kg, nw_kg, gw_kg,
           front_glass, back_glass, frame, connector_type, junction_box,
           operating_temperature, storage_temperature, warranty_years, price_egp,
-          supplier, availability, image_url, notes, created_at, updated_at
+          supplier, availability, image_url, notes${hasSpecsCol ? ', specs_json' : ''}, created_at, updated_at
         ) VALUES (
           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, datetime('now'), datetime('now')
+          ?, ?, ?, ?${hasSpecsCol ? ', ?' : ''}, datetime('now'), datetime('now')
         )
         ON CONFLICT(product_id) DO UPDATE SET
           product_category = excluded.product_category,
@@ -2284,19 +2576,29 @@ async function handleProducts(request: Request, env: Env, path: string, method: 
           technology = excluded.technology,
           cell_type = excluded.cell_type,
           number_of_cells = excluded.number_of_cells,
-          power_w = excluded.power_w,
-          rated_power_kw = excluded.rated_power_kw,
-          ac_voltage_v = excluded.ac_voltage_v,
-          battery_voltage_v = excluded.battery_voltage_v,
-          nominal_voltage_v = excluded.nominal_voltage_v,
-          capacity_ah = excluded.capacity_ah,
-          max_pv_open_circuit_voltage_v = excluded.max_pv_open_circuit_voltage_v,
-          pv_mppt_voltage_range_v = excluded.pv_mppt_voltage_range_v,
+          ${pExpr('power_w')},
+          ${pExpr('rated_power_kw')},
+          ${pExpr('surge_power_w')},
+          ${pExpr('ac_voltage_v')},
+          ${pExpr('peak_efficiency_percent')},
+          ${pExpr('transfer_time_ms')},
+          ${pExpr('battery_voltage_v')},
+          ${pExpr('nominal_voltage_v')},
+          capacity_ah = COALESCE(excluded.capacity_ah, products.capacity_ah),
+          ${pExpr('max_output_power_kw')},
+          ${pExpr('max_continuous_charge_current_a')},
+          ${pExpr('max_continuous_discharge_current_a')},
+          ${pExpr('max_pv_open_circuit_voltage_v')},
+          ${pExpr('max_pv_array_power_w')},
+          ${pExpr('max_pv_input_current_a')},
+          ${pExpr('pv_mppt_voltage_range_v')},
+          ${pExpr('max_solar_charger_current_a')},
+          ${pExpr('max_ac_charger_current_a')},
           vmp_v = excluded.vmp_v,
           voc_v = excluded.voc_v,
           imp_a = excluded.imp_a,
           isc_a = excluded.isc_a,
-          efficiency_percent = excluded.efficiency_percent,
+          ${pExpr('efficiency_percent')},
           dimensions_mm = excluded.dimensions_mm,
           weight_kg = excluded.weight_kg,
           warranty_years = excluded.warranty_years,
@@ -2304,7 +2606,7 @@ async function handleProducts(request: Request, env: Env, path: string, method: 
           supplier = COALESCE(excluded.supplier, products.supplier),
           availability = excluded.availability,
           image_url = COALESCE(excluded.image_url, products.image_url),
-          notes = excluded.notes,
+          notes = excluded.notes,${postSpecsUpsertExpr}
           updated_at = datetime('now')
       `;
       bindParams = [
@@ -2371,7 +2673,8 @@ async function handleProducts(request: Request, env: Env, path: string, method: 
         body.supplier || null,
         body.availability || 'Available',
         body.image_url || null,
-        body.notes || null
+        body.notes || null,
+        ...(hasSpecsCol ? [postSpecsJsonValue] : []),
       ];
     }
 
@@ -2413,14 +2716,7 @@ async function handleProducts(request: Request, env: Env, path: string, method: 
 
     if (!productId) return errorJson('Product ID required in path', 400, request);
 
-    let existing: any = await env.DB.prepare('SELECT * FROM products WHERE product_id = ?')
-      .bind(productId)
-      .first();
-    if (!existing) {
-      existing = await env.DB.prepare('SELECT * FROM products WHERE id = ?')
-        .bind(productId)
-        .first();
-    }
+    const existing: any = await findProductById(env.DB, productId, '*');
     if (!existing) return errorJson(`Product not found: ${productId}`, 404, request);
 
     const targetProductId = existing.product_id ? String(existing.product_id).trim() : '';
@@ -2521,72 +2817,148 @@ async function handleProducts(request: Request, env: Env, path: string, method: 
     const maxPvVoc = body.max_pv_open_circuit_voltage_v !== undefined ? body.max_pv_open_circuit_voltage_v : null;
     const pvMpptRangeV = toNonEmptyStringOrNull(body.pv_mppt_voltage_range_v);
 
+    // 10 existing inverter D1 columns (all nullable, updated strictly via COALESCE when provided)
+    const maxPvArrayPowerW = body.max_pv_array_power_w !== undefined ? body.max_pv_array_power_w : null;
+    const maxPvInputCurrentA = body.max_pv_input_current_a !== undefined ? body.max_pv_input_current_a : null;
+    const peakEfficiencyPercent = body.peak_efficiency_percent !== undefined ? body.peak_efficiency_percent : null;
+    const maxSolarChargerCurrentA = body.max_solar_charger_current_a !== undefined ? body.max_solar_charger_current_a : null;
+    const maxAcChargerCurrentA = body.max_ac_charger_current_a !== undefined ? body.max_ac_charger_current_a : null;
+    const surgePowerW = body.surge_power_w !== undefined ? body.surge_power_w : null;
+    const maxContinuousChargeCurrentA = body.max_continuous_charge_current_a !== undefined ? body.max_continuous_charge_current_a : null;
+    const maxContinuousDischargeCurrentA = body.max_continuous_discharge_current_a !== undefined ? body.max_continuous_discharge_current_a : null;
+    const maxOutputPowerKw = body.max_output_power_kw !== undefined ? body.max_output_power_kw : null;
+    const transferTimeMs = body.transfer_time_ms !== undefined ? body.transfer_time_ms : null;
+
+    // Validate optional specs_json
+    const specsNorm = normalizeSpecsJson(rawBody?.specs_json);
+    if (specsNorm.error) {
+      return json(
+        {
+          ok: false,
+          success: false,
+          field: 'specs_json',
+          error: {
+            code: 'INVALID_SPECS_JSON',
+            field: 'specs_json',
+            message: specsNorm.error,
+          },
+          message: specsNorm.error,
+        },
+        400,
+        request
+      );
+    }
+
+    const existingType = existing.product_type ? String(existing.product_type).trim() : null;
+    const normExistingType = normalizeInverterTypeName(existingType);
+    const normProductType = normalizeInverterTypeName(productType);
+    const isInverterUpdate =
+      isInverterProductCategory(productCategory) ||
+      isInverterProductCategory(existing.product_category);
+    const isInverterTypeChange = Boolean(
+      isInverterUpdate &&
+        normExistingType &&
+        normProductType &&
+        normExistingType !== normProductType
+    );
+
+    const hasSpecsCol = await hasSpecsJsonColumn(env.DB);
+    let specsJsonUpdateClause = '';
+    const extraUpdateParams: any[] = [];
+    if (hasSpecsCol && specsNorm.provided) {
+      const shouldReplace =
+        rawBody?.replace_specs_json === true ||
+        isInverterTypeChange ||
+        (productType !== null && existingType !== null && existingType !== productType);
+      let nextSpecsJson: string | null;
+      if (shouldReplace || specsNorm.obj === null) {
+        nextSpecsJson = specsNorm.value;
+      } else {
+        const merged = { ...parseExistingSpecsJson(existing.specs_json), ...specsNorm.obj };
+        nextSpecsJson = JSON.stringify(merged);
+      }
+      specsJsonUpdateClause = '\n        specs_json = ?,';
+      extraUpdateParams.push(nextSpecsJson);
+    }
+
     // Suppliers CANNOT transfer product ownership to anyone else; Admin preserves existing supplier if omitted
     const supplier =
       authCheck.role === 'supplier'
         ? authCheck.uid
         : toNonEmptyStringOrNull(body.supplier ?? body.supplier_id) ?? null;
 
+    // On inverter type change, explicitly clear columns that do NOT belong to the new type
+    // and overwrite allowed columns directly (never rely on COALESCE alone on type switch).
+    // On normal edits (same type or non-inverters), strictly preserve omitted columns via COALESCE.
+    const updateExpr = (col: string): string => {
+      if (
+        isInverterTypeChange &&
+        normProductType &&
+        INVERTER_ALLOWED_D1_COLUMNS[normProductType] &&
+        (INVERTER_TYPE_SPECIFIC_D1_COLUMNS as readonly string[]).includes(col)
+      ) {
+        return INVERTER_ALLOWED_D1_COLUMNS[normProductType].has(col)
+          ? `${col} = ?`
+          : `${col} = NULL`;
+      }
+      return `${col} = COALESCE(?, ${col})`;
+    };
+
+    const dynamicBindings: Array<[string, any]> = [
+      ['brand', brand],
+      ['model', model],
+      ['product_category', productCategory],
+      ['product_type', productType],
+      ['technology', technology],
+      ['power_w', powerW],
+      ['rated_power_kw', ratedPowerKw],
+      ['price_egp', priceEgp],
+      ['efficiency_percent', efficiencyPercent],
+      ['warranty_years', warrantyYears],
+      ['dimensions_mm', dimensionsMm],
+      ['weight_kg', weightKg],
+      ['notes', notes],
+      ['image_url', imageUrl],
+      ['availability', availability],
+      ['vmp_v', vmpV],
+      ['imp_a', impA],
+      ['voc_v', vocV],
+      ['isc_a', iscA],
+      ['ac_voltage_v', acVoltageV],
+      ['nominal_voltage_v', nominalVoltageV],
+      ['battery_voltage_v', batteryVoltageV],
+      ['capacity_ah', capacityAh],
+      ['max_pv_open_circuit_voltage_v', maxPvVoc],
+      ['pv_mppt_voltage_range_v', pvMpptRangeV],
+      ['max_pv_array_power_w', maxPvArrayPowerW],
+      ['max_pv_input_current_a', maxPvInputCurrentA],
+      ['peak_efficiency_percent', peakEfficiencyPercent],
+      ['max_solar_charger_current_a', maxSolarChargerCurrentA],
+      ['max_ac_charger_current_a', maxAcChargerCurrentA],
+      ['surge_power_w', surgePowerW],
+      ['max_continuous_charge_current_a', maxContinuousChargeCurrentA],
+      ['max_continuous_discharge_current_a', maxContinuousDischargeCurrentA],
+      ['max_output_power_kw', maxOutputPowerKw],
+      ['transfer_time_ms', transferTimeMs],
+      ['supplier', supplier],
+    ];
+
+    const setClauses: string[] = [];
+    const bindValues: any[] = [];
+    for (const [col, val] of dynamicBindings) {
+      const expr = updateExpr(col);
+      setClauses.push(`        ${expr}`);
+      if (expr.includes('?')) {
+        bindValues.push(val);
+      }
+    }
+
     await env.DB.prepare(
-      `UPDATE products SET 
-        brand = COALESCE(?, brand),
-        model = COALESCE(?, model),
-        product_category = COALESCE(?, product_category),
-        product_type = COALESCE(?, product_type),
-        technology = COALESCE(?, technology),
-        power_w = COALESCE(?, power_w),
-        rated_power_kw = COALESCE(?, rated_power_kw),
-        price_egp = COALESCE(?, price_egp),
-        efficiency_percent = COALESCE(?, efficiency_percent),
-        warranty_years = COALESCE(?, warranty_years),
-        dimensions_mm = COALESCE(?, dimensions_mm),
-        weight_kg = COALESCE(?, weight_kg),
-        notes = COALESCE(?, notes),
-        image_url = COALESCE(?, image_url),
-        availability = COALESCE(?, availability),
-        vmp_v = COALESCE(?, vmp_v),
-        imp_a = COALESCE(?, imp_a),
-        voc_v = COALESCE(?, voc_v),
-        isc_a = COALESCE(?, isc_a),
-        ac_voltage_v = COALESCE(?, ac_voltage_v),
-        nominal_voltage_v = COALESCE(?, nominal_voltage_v),
-        battery_voltage_v = COALESCE(?, battery_voltage_v),
-        capacity_ah = COALESCE(?, capacity_ah),
-        max_pv_open_circuit_voltage_v = COALESCE(?, max_pv_open_circuit_voltage_v),
-        pv_mppt_voltage_range_v = COALESCE(?, pv_mppt_voltage_range_v),
-        supplier = COALESCE(?, supplier),
+      `UPDATE products SET \n${setClauses.join(',\n')},${specsJsonUpdateClause}
         updated_at = datetime('now')
       WHERE product_id = ?`
     )
-      .bind(
-        brand,
-        model,
-        productCategory,
-        productType,
-        technology,
-        powerW,
-        ratedPowerKw,
-        priceEgp,
-        efficiencyPercent,
-        warrantyYears,
-        dimensionsMm,
-        weightKg,
-        notes,
-        imageUrl,
-        availability,
-        vmpV,
-        impA,
-        vocV,
-        iscA,
-        acVoltageV,
-        nominalVoltageV,
-        batteryVoltageV,
-        capacityAh,
-        maxPvVoc,
-        pvMpptRangeV,
-        supplier,
-        targetProductId
-      )
+      .bind(...bindValues, ...extraUpdateParams, targetProductId)
       .run();
 
     const updatedRow: any = await env.DB.prepare('SELECT * FROM products WHERE product_id = ?')
@@ -2636,14 +3008,7 @@ async function handleProducts(request: Request, env: Env, path: string, method: 
       }
     }
 
-    let existing: any = await env.DB.prepare('SELECT * FROM products WHERE product_id = ?')
-      .bind(productId)
-      .first();
-    if (!existing) {
-      existing = await env.DB.prepare('SELECT * FROM products WHERE id = ?')
-        .bind(productId)
-        .first();
-    }
+    const existing: any = await findProductById(env.DB, productId, '*');
     if (!existing) return errorJson(`Product not found: ${productId}`, 404, request);
 
     const targetProductId = existing.product_id ? String(existing.product_id).trim() : '';
@@ -4162,10 +4527,8 @@ async function handleProductReviews(request: Request, env: Env, path: string, me
       return errorJson("Rating must be an integer between 1 and 5", 400, request);
     }
 
-    // Verify target product exists (Foreign Key Integrity)
-    const productExists = await env.DB.prepare('SELECT product_id FROM products WHERE product_id = ? OR id = ?')
-      .bind(productId, productId)
-      .first();
+    // Verify target product exists (Foreign Key Integrity, supports schemas with or without id column)
+    const productExists = await findProductById(env.DB, String(productId), 'product_id');
     if (!productExists) {
       return errorJson(`Referenced product '${productId}' does not exist in catalog`, 404, request);
     }

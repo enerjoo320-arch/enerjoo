@@ -71,6 +71,7 @@ export interface Product {
   max_pv_open_circuit_voltage_v?: number;
   mppt_count?: number;
   hp?: number | string;
+  specs_json?: Record<string, any> | string | null;
 }
 
 export const SOLAR_PANEL_BRANDS = [

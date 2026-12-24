@@ -15,6 +15,13 @@ import {
   parseAndValidateNumericField,
   stripLegacyUnitFromNumericInput,
 } from '../utils/productNumericValidation';
+import { InverterDynamicFields } from './InverterDynamicFields';
+import {
+  extractInitialInverterState,
+  validateInverterForm,
+  buildInverterPayload,
+  InverterDynamicFormState,
+} from '../utils/inverterFormConfig';
 
 export const STANDARD_PUMP_HP_OPTIONS = [1, 2, 3, 5.5, 7.5, 10, 15, 20, 25, 30, 40, 50, 75, 100];
 
@@ -409,11 +416,15 @@ export const ProductForm: React.FC<{
   );
   
   const [formData, setFormData] = useState(() => extractInitialFormData(initialData));
+  const [inverterState, setInverterState] = useState<InverterDynamicFormState>(() =>
+    extractInitialInverterState(initialData)
+  );
   const [uploadedMainImageUrl, setUploadedMainImageUrl] = useState<string | null>(null);
 
   // Sync state whenever initialData changes (e.g. user selects another product or switches views)
   useEffect(() => {
     setFormData(extractInitialFormData(initialData));
+    setInverterState(extractInitialInverterState(initialData));
     setImagePreview(initialData?.image || null);
     setUploadedMainImageUrl(null);
     setExistingAdditionalUrls(initialData?.additionalImages || []);
@@ -470,7 +481,8 @@ export const ProductForm: React.FC<{
       case 'panels':
         return [...common, 'power', 'efficiency', 'type', 'voltage', 'voc', 'current', 'isc', 'weight'];
       case 'inverters':
-        return [...common, 'powerKw', 'hp', 'efficiency', 'type', 'mppt', 'maxPvVoltage', 'mpptCount', 'voltage', 'current', 'weight'];
+        // Inverter-specific fields are rendered dynamically via <InverterDynamicFields />
+        return [...common, 'weight'];
       case 'batteries':
         return [...common, 'capacity', 'voltage', 'type', 'weight'];
       case 'pumps':
@@ -701,45 +713,63 @@ export const ProductForm: React.FC<{
       return;
     }
 
+    const isInverterCategory = formData.category === 'inverters';
+    let invValidationPassed = true;
+    if (isInverterCategory) {
+      const invCheck = validateInverterForm(inverterState, lang);
+      if (!invCheck.valid) {
+        invValidationPassed = false;
+        setUploadError(invCheck.errorMessage || (lang === 'ar' ? 'يرجى مراجعة بيانات الإنفرتر.' : 'Please review inverter fields.'));
+        return;
+      }
+    }
+
     const powerRequired = formData.category === 'panels';
-    const powerCheck = parseAndValidateNumericField(formData.power, 'power_w', {
-      required: powerRequired,
-      allowZero: false,
-      lang,
-    });
+    const powerCheck = isInverterCategory
+      ? { valid: true as const, value: null as number | null, errorMessage: undefined as string | undefined }
+      : parseAndValidateNumericField(formData.power, 'power_w', {
+          required: powerRequired,
+          allowZero: false,
+          lang,
+        });
     if (!powerCheck.valid) {
       setUploadError(`فشل حفظ التغيير في قاعدة البيانات: ${powerCheck.errorMessage}`);
       return;
     }
 
-    const isPumpInverter = formData.category === 'inverters' && formData.type === 'Pump Inverter';
-    const powerKwRequired = formData.category === 'inverters' && !isPumpInverter;
-    const powerKwCheck = parseAndValidateNumericField(formData.powerKw, 'rated_power_kw', {
-      required: powerKwRequired,
-      allowZero: false,
-      lang,
-    });
+    const powerKwRequired = false;
+    const powerKwCheck = isInverterCategory
+      ? { valid: true as const, value: null as number | null, errorMessage: undefined as string | undefined }
+      : parseAndValidateNumericField(formData.powerKw, 'rated_power_kw', {
+          required: powerKwRequired,
+          allowZero: false,
+          lang,
+        });
     if (!powerKwCheck.valid) {
       setUploadError(`فشل حفظ التغيير في قاعدة البيانات: ${powerKwCheck.errorMessage}`);
       return;
     }
 
-    const hpRequired = formData.category === 'pumps' || isPumpInverter;
-    const hpCheck = parseAndValidateNumericField(formData.hp, 'hp', {
-      required: hpRequired,
-      allowZero: false,
-      lang,
-    });
+    const hpRequired = formData.category === 'pumps';
+    const hpCheck = isInverterCategory
+      ? { valid: true as const, value: null as number | null, errorMessage: undefined as string | undefined }
+      : parseAndValidateNumericField(formData.hp, 'hp', {
+          required: hpRequired,
+          allowZero: false,
+          lang,
+        });
     if (!hpCheck.valid) {
       setUploadError(`فشل حفظ التغيير في قاعدة البيانات: ${hpCheck.errorMessage}`);
       return;
     }
 
-    const efficiencyCheck = parseAndValidateNumericField(formData.efficiency, 'efficiency', {
-      required: false,
-      allowZero: false,
-      lang,
-    });
+    const efficiencyCheck = isInverterCategory
+      ? { valid: true as const, value: null as number | null, errorMessage: undefined as string | undefined }
+      : parseAndValidateNumericField(formData.efficiency, 'efficiency', {
+          required: false,
+          allowZero: false,
+          lang,
+        });
     if (!efficiencyCheck.valid) {
       setUploadError(`فشل حفظ التغيير في قاعدة البيانات: ${efficiencyCheck.errorMessage}`);
       return;
@@ -818,45 +848,12 @@ export const ProductForm: React.FC<{
         return;
       }
       batteryVoltageNum = batVoltCheck.value;
-    } else if (formData.category === 'inverters') {
-      acVoltageStr = formData.voltage?.trim() || undefined;
     }
 
-    // Inverter specific numeric fields: max_pv_open_circuit_voltage_v & number_of_mppt (mppt_count)
-    let maxPvVoltageNum: number | null = null;
-    let mpptCountNum: number | null = null;
-    if (formData.category === 'inverters') {
-      const maxPvCheck = parseAndValidateNumericField(
-        formData.maxPvVoltage,
-        'max_pv_open_circuit_voltage_v',
-        {
-          required: false,
-          allowZero: false,
-          lang,
-        }
-      );
-      if (!maxPvCheck.valid) {
-        setUploadError(`فشل حفظ التغيير في قاعدة البيانات: ${maxPvCheck.errorMessage}`);
-        return;
-      }
-      maxPvVoltageNum = maxPvCheck.value;
-
-      const mpptCountCheck = parseAndValidateNumericField(
-        formData.mpptCount,
-        'number_of_mppt',
-        {
-          required: false,
-          integerOnly: true,
-          allowZero: false,
-          lang,
-        }
-      );
-      if (!mpptCountCheck.valid) {
-        setUploadError(`فشل حفظ التغيير في قاعدة البيانات: ${mpptCountCheck.errorMessage}`);
-        return;
-      }
-      mpptCountNum = mpptCountCheck.value;
-    }
+    // Legacy non-dynamic fields are unused for inverters (handled by validateInverterForm & buildInverterPayload)
+    const maxPvVoltageNum: number | null = null;
+    const mpptCountNum: number | null = null;
+    if (!invValidationPassed) return;
 
     const weightCheck = parseAndValidateNumericField(formData.weight, 'weight_kg', {
       required: false,
@@ -950,16 +947,14 @@ export const ProductForm: React.FC<{
       const cleanHp = hpCheck.value !== null ? hpCheck.value : undefined;
       const cleanPowerKw = powerKwCheck.value !== null ? powerKwCheck.value : undefined;
 
+      const invPayload = isInverterCategory
+        ? buildInverterPayload(inverterState, initialData)
+        : null;
+
       let effectivePower: number | undefined = undefined;
-      if (formData.category === 'inverters') {
-        if (cleanPowerKw !== undefined) {
-          effectivePower = Number((cleanPowerKw * 1000).toFixed(2));
-        } else if (cleanHp !== undefined) {
-          effectivePower = Math.round(cleanHp * 746);
-        } else if (powerCheck.value !== null) {
-          effectivePower = powerCheck.value;
-        } else if (initialData?.power) {
-          effectivePower = initialData.power;
+      if (isInverterCategory && invPayload) {
+        if (invPayload.powerWForProduct > 0) {
+          effectivePower = invPayload.powerWForProduct;
         }
       } else if (formData.category === 'pumps') {
         if (cleanHp !== undefined) {
@@ -982,19 +977,117 @@ export const ProductForm: React.FC<{
       const parsedPrice = priceCheck.value ?? (initialData?.price ?? 0);
       const isPriceManuallySet = parsedPrice > 0 && (!initialData || parsedPrice !== initialData.price || Boolean(initialData.specs?.customPrice));
 
-      const cleanEfficiency = efficiencyCheck.value !== null ? efficiencyCheck.value : undefined;
+      const cleanEfficiency = isInverterCategory && invPayload
+        ? (invPayload.efficiencyForProduct > 0 ? invPayload.efficiencyForProduct : undefined)
+        : (efficiencyCheck.value !== null ? efficiencyCheck.value : undefined);
       const cleanWarranty = warrantyCheck.value !== null ? warrantyCheck.value : undefined;
       const cleanWeight = weightCheck.value !== null ? weightCheck.value : undefined;
       const cleanCapacity = capacityCheck.value !== null ? capacityCheck.value : undefined;
-      const resolvedRatedPowerKw =
-        cleanPowerKw !== undefined
-          ? cleanPowerKw
-          : effectivePower !== undefined && effectivePower > 0
-          ? Number((effectivePower / 1000).toFixed(4))
-          : undefined;
+      const resolvedRatedPowerKw = isInverterCategory && invPayload
+        ? invPayload.d1Fields.rated_power_kw
+        : (cleanPowerKw !== undefined
+            ? cleanPowerKw
+            : effectivePower !== undefined && effectivePower > 0
+            ? Number((effectivePower / 1000).toFixed(4))
+            : undefined);
+
+      // For inverters: only include active type specs + shared metadata (never leak stale fields from other types)
+      const baseSpecsForSave = isInverterCategory && invPayload
+        ? {
+            customPrice: isPriceManuallySet ? parsedPrice : undefined,
+            description: formData.description,
+            notes: formData.description,
+            warranty: cleanWarranty,
+            weight: cleanWeight,
+            weightKg: cleanWeight,
+            length: lengthVal,
+            width: widthVal,
+            thickness: thicknessVal,
+            dimensionUnit: dimensionUnitVal,
+            area: finalArea,
+            ...invPayload.specs,
+          }
+        : {
+            ...(initialData?.specs || {}),
+            customPrice: isPriceManuallySet ? parsedPrice : undefined,
+            description: formData.description,
+            notes: formData.description,
+            power: effectivePower,
+            hp: cleanHp,
+            horsepower: cleanHp,
+            horsePower: cleanHp,
+            pumpHorsepower: cleanHp,
+            motorPowerRange: cleanHp ? `${cleanHp} HP (${resolvedRatedPowerKw || (cleanHp * 0.746).toFixed(1)} kW)` : (initialData?.specs?.motorPowerRange || undefined),
+            efficiency: cleanEfficiency,
+            warranty: cleanWarranty,
+            type: formData.type || undefined,
+            productType: formData.type || undefined,
+            technology: formData.type || undefined,
+            phase: undefined,
+            batterySupport: undefined,
+            mpptCount: mpptCountNum ?? undefined,
+            numberOfMppt: mpptCountNum ?? undefined,
+            maxPvVoltage: maxPvVoltageNum ?? undefined,
+            maxPvOpenCircuitVoltageV: maxPvVoltageNum ?? undefined,
+            voltage:
+              formData.category === 'panels'
+                ? vmpNum ?? undefined
+                : formData.category === 'batteries'
+                ? batteryVoltageNum ?? undefined
+                : formData.voltage?.trim() || undefined,
+            vmpV: vmpNum ?? undefined,
+            vocV: vocNum ?? undefined,
+            nominalVoltage: batteryVoltageNum ?? undefined,
+            acVoltageV: acVoltageStr,
+            current:
+              formData.category === 'panels'
+                ? impNum ?? undefined
+                : formData.current?.trim() || undefined,
+            impA: impNum ?? undefined,
+            iscA: iscNum ?? undefined,
+            maxContinuousDischargeCurrentA:
+              formData.category === 'batteries' && formData.current
+                ? parseFloat(formData.current) || undefined
+                : undefined,
+            pvMpptVoltageRangeV: formData.mppt?.trim() || undefined,
+            mppt: formData.mppt?.trim() || undefined,
+            weight: cleanWeight,
+            weightKg: cleanWeight,
+            capacity: cleanCapacity,
+            capacityAh: cleanCapacity,
+            powerKw: resolvedRatedPowerKw,
+            ratedPowerKw: resolvedRatedPowerKw,
+            crossSection: formData.crossSection?.trim() || undefined,
+            cableLength: formData.category === 'cables' ? formData.length?.trim() || undefined : undefined,
+            length: lengthVal,
+            width: widthVal,
+            thickness: thicknessVal,
+            dimensionUnit: dimensionUnitVal,
+            area: finalArea,
+            material: formData.material?.trim() || undefined,
+            maxWind: formData.maxWind?.trim() || undefined,
+            ipRating: formData.ipRating?.trim() || undefined,
+            poles: formData.poles?.trim() || undefined,
+            quantity: formData.quantity?.trim() || undefined,
+            color: formData.color?.trim() || undefined,
+          };
+
+      const safeBaseMetadata = isInverterCategory && initialData
+        ? {
+            product_id: (initialData as any).product_id,
+            product_category: (initialData as any).product_category,
+            owner_uid: (initialData as any).owner_uid,
+            supplier: (initialData as any).supplier,
+            supplier_id: (initialData as any).supplier_id,
+            createdAt: (initialData as any).createdAt,
+            created_at: (initialData as any).created_at,
+            verified: (initialData as any).verified,
+            dimensions_mm: (initialData as any).dimensions_mm,
+          }
+        : (initialData || {});
 
       const newProduct: any = {
-        ...(initialData || {}),
+        ...safeBaseMetadata,
         id: initialData?.id || draftProductIdRef.current,
         name: formData.name,
         nameAr: formData.name,
@@ -1003,7 +1096,7 @@ export const ProductForm: React.FC<{
         price: parsedPrice,
         customPrice: isPriceManuallySet ? parsedPrice : undefined,
         power: effectivePower ?? 0,
-        hp: cleanHp,
+        hp: isInverterCategory && invPayload ? invPayload.hpForProduct : cleanHp,
         efficiency: cleanEfficiency ?? 0,
         warranty: cleanWarranty ?? 0,
         image: imageUrl || initialData?.image || 'https://images.unsplash.com/photo-1509391366360-2e959784a276?q=80&w=2944&auto=format&fit=crop',
@@ -1018,84 +1111,26 @@ export const ProductForm: React.FC<{
         status: formData.status as any,
         updatedAt: new Date().toISOString().split('T')[0],
         supplierId: user?.type === 'supplier' ? (user.uid || '') : (initialData?.supplierId || user?.uid || ''),
-        max_pv_open_circuit_voltage_v: maxPvVoltageNum ?? undefined,
-        mppt_count: mpptCountNum ?? undefined,
+        max_pv_open_circuit_voltage_v: isInverterCategory && invPayload ? invPayload.d1Fields.max_pv_open_circuit_voltage_v : (maxPvVoltageNum ?? undefined),
+        mppt_count: isInverterCategory && invPayload ? invPayload.specsJson.mppt_count : (mpptCountNum ?? undefined),
         vmp_v: vmpNum ?? undefined,
         voc_v: vocNum ?? undefined,
         imp_a: impNum ?? undefined,
         isc_a: iscNum ?? undefined,
-        nominal_voltage_v: batteryVoltageNum ?? undefined,
-        battery_voltage_v: batteryVoltageNum ?? undefined,
-        ac_voltage_v: acVoltageStr,
+        nominal_voltage_v: isInverterCategory && invPayload ? invPayload.d1Fields.nominal_voltage_v : (batteryVoltageNum ?? undefined),
+        battery_voltage_v: isInverterCategory && invPayload ? invPayload.d1Fields.battery_voltage_v : (batteryVoltageNum ?? undefined),
+        ac_voltage_v: isInverterCategory && invPayload ? invPayload.d1Fields.ac_voltage_v : acVoltageStr,
         weight_kg: cleanWeight,
         capacity_ah: cleanCapacity,
         rated_power_kw: resolvedRatedPowerKw,
+        ...(isInverterCategory && invPayload ? {
+          ...invPayload.d1Fields,
+          specs_json: invPayload.specsJson,
+          replace_specs_json: true,
+        } : {}),
         description: formData.description,
         notes: formData.description,
-        specs: {
-          ...(initialData?.specs || {}),
-          customPrice: isPriceManuallySet ? parsedPrice : undefined,
-          description: formData.description,
-          notes: formData.description,
-          power: effectivePower,
-          hp: cleanHp,
-          horsepower: cleanHp,
-          horsePower: cleanHp,
-          pumpHorsepower: cleanHp,
-          motorPowerRange: cleanHp ? `${cleanHp} HP (${resolvedRatedPowerKw || (cleanHp * 0.746).toFixed(1)} kW)` : (initialData?.specs?.motorPowerRange || undefined),
-          efficiency: cleanEfficiency,
-          warranty: cleanWarranty,
-          type: formData.type || undefined,
-          productType: formData.type || undefined,
-          technology: formData.type || undefined,
-          phase: formData.category === 'inverters' ? formData.phase : undefined,
-          batterySupport: formData.category === 'inverters' ? formData.batterySupport : undefined,
-          mpptCount: mpptCountNum ?? undefined,
-          numberOfMppt: mpptCountNum ?? undefined,
-          maxPvVoltage: maxPvVoltageNum ?? undefined,
-          maxPvOpenCircuitVoltageV: maxPvVoltageNum ?? undefined,
-          voltage:
-            formData.category === 'panels'
-              ? vmpNum ?? undefined
-              : formData.category === 'batteries'
-              ? batteryVoltageNum ?? undefined
-              : formData.voltage?.trim() || undefined,
-          vmpV: vmpNum ?? undefined,
-          vocV: vocNum ?? undefined,
-          nominalVoltage: batteryVoltageNum ?? undefined,
-          acVoltageV: acVoltageStr,
-          current:
-            formData.category === 'panels'
-              ? impNum ?? undefined
-              : formData.current?.trim() || undefined,
-          impA: impNum ?? undefined,
-          iscA: iscNum ?? undefined,
-          maxContinuousDischargeCurrentA:
-            formData.category === 'batteries' && formData.current
-              ? parseFloat(formData.current) || undefined
-              : undefined,
-          pvMpptVoltageRangeV: formData.mppt?.trim() || undefined,
-          mppt: formData.mppt?.trim() || undefined,
-          weight: cleanWeight,
-          weightKg: cleanWeight,
-          capacity: cleanCapacity,
-          capacityAh: cleanCapacity,
-          powerKw: resolvedRatedPowerKw,
-          ratedPowerKw: resolvedRatedPowerKw,
-          crossSection: formData.crossSection?.trim() || undefined,
-          cableLength: formData.category === 'cables' ? formData.length?.trim() || undefined : undefined,
-          length: lengthVal,
-          width: widthVal,
-          thickness: thicknessVal,
-          dimensionUnit: dimensionUnitVal,
-          area: finalArea,
-          material: formData.material?.trim() || undefined,
-          maxWind: formData.maxWind?.trim() || undefined,
-          ipRating: formData.ipRating?.trim() || undefined,
-          poles: formData.poles?.trim() || undefined,
-          quantity: formData.quantity?.trim() || undefined,
-          color: formData.color?.trim() || undefined,
-        },
+        specs: baseSpecsForSave,
         suppliers: (initialData?.suppliers && initialData.suppliers.length > 0)
           ? initialData.suppliers.map(s => ({
               ...s,
@@ -1235,6 +1270,14 @@ export const ProductForm: React.FC<{
               </p>
             )}
           </div>
+        )}
+
+        {formData.category === 'inverters' && (
+          <InverterDynamicFields
+            lang={lang}
+            state={inverterState}
+            onChange={(patch) => setInverterState((prev) => ({ ...prev, ...patch }))}
+          />
         )}
 
         {fields.includes('power') && (

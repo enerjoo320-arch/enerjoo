@@ -5,6 +5,7 @@ import { translations } from '../translations';
 import { motion } from 'motion/react';
 import { getSupplierDisplayName } from '../utils/supplierUtils';
 import { getSupplierWhatsAppUrl, SUPPLIER_CONTACT_PHONE_DISPLAY } from '../constants/contact';
+import { getEffectiveInverterPowerKw, getEffectiveInverterPowerW, getPumpInverterHp } from '../utils/inverterClassification';
 
 const DEFAULT_PRODUCT_IMAGE = 'https://images.unsplash.com/photo-1509391365360-2e959784a276?auto=format&fit=crop&q=80&w=800';
 
@@ -40,14 +41,16 @@ export const CompareView: React.FC<CompareViewProps> = ({ products, lang, onBack
       key: 'power', 
       label: t.power, 
       render: (p: Product) => {
-        const hpVal = p.specs?.hp || p.specs?.horsepower || p.specs?.horsePower || p.specs?.pumpHorsepower || (p as any).hp;
         if (p.category === 'inverters') {
-          if (hpVal && hpVal !== 'Unknown') {
-            const kw = p.specs?.powerKw ? `${p.specs.powerKw} kW` : (p.power >= 1000 ? `${p.power / 1000} kW` : (p.specs?.ratedPowerKw ? `${p.specs.ratedPowerKw} kW` : ''));
-            return isAr ? `${hpVal} حصان ${kw ? `(${kw})` : ''}` : `${hpVal} HP ${kw ? `(${kw})` : ''}`;
+          const hpVal = getPumpInverterHp(p);
+          const effectiveKw = getEffectiveInverterPowerKw(p);
+          if (hpVal !== null) {
+            const kw = effectiveKw !== null ? `(≈ ${effectiveKw} kW)` : '';
+            return isAr ? `${hpVal} حصان${kw ? ` ${kw}` : ''}` : `${hpVal} HP${kw ? ` ${kw}` : ''}`;
           }
-          return p.specs?.powerKw ? `${p.specs.powerKw} kW` : (p.specs?.ratedPowerKw ? `${p.specs.ratedPowerKw} kW` : (p.power >= 1000 ? `${p.power / 1000} kW` : `${p.power} W`));
+          return effectiveKw !== null ? `${effectiveKw} kW` : '-';
         }
+        const hpVal = p.specs?.hp || p.specs?.horsepower || p.specs?.horsePower || p.specs?.pumpHorsepower || (p as any).hp;
         if (p.category === 'pumps') {
           if (hpVal && hpVal !== 'Unknown') {
             const kw = p.specs?.powerKw ? `(${p.specs.powerKw} kW)` : '';
@@ -71,7 +74,12 @@ export const CompareView: React.FC<CompareViewProps> = ({ products, lang, onBack
 
   const getBest = (key: string) => {
     if (key === 'price') return Math.min(...products.map(p => p.price));
-    if (key === 'power') return Math.max(...products.map(p => p.power));
+    if (key === 'power') {
+      const vals = products
+        .map(p => (p.category === 'inverters' ? (getEffectiveInverterPowerW(p) ?? 0) : (Number.isFinite(p.power) ? p.power : 0)))
+        .filter(v => v > 0);
+      return vals.length > 0 ? Math.max(...vals) : null;
+    }
     if (key === 'efficiency') return Math.max(...products.map(p => p.efficiency));
     return null;
   };
